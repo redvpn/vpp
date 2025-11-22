@@ -160,6 +160,8 @@ list(APPEND VNET_SOURCES
   ethernet/node.c
   ethernet/pg.c
   ethernet/sfp.c
+  ethernet/sfp_sff8472.c
+  ethernet/sfp_sff8636.c
   ethernet/p2p_ethernet.c
   ethernet/p2p_ethernet_input.c
   ethernet/p2p_ethernet_api.c
@@ -177,6 +179,8 @@ list(APPEND VNET_HEADERS
   ethernet/packet.h
   ethernet/types.def
   ethernet/sfp.h
+  ethernet/sfp_sff8472.h
+  ethernet/sfp_sff8636.h
   ethernet/p2p_ethernet.h
   ethernet/arp_packet.h
 )
@@ -459,6 +463,8 @@ list(APPEND VNET_HEADERS
   ip/punt.h
   ip/reass/ip4_sv_reass.h
   ip/reass/ip6_sv_reass.h
+  ip/reass/ip4_full_reass.h
+  ip/reass/ip6_full_reass.h
 )
 
 list(APPEND VNET_API_FILES
@@ -974,9 +980,11 @@ list(APPEND VNET_SOURCES
   session/application.c
   session/application_worker.c
   session/session_cli.c
+  session/application_eventing.c
   session/application_interface.c
   session/application_local.c
   session/application_namespace.c
+  session/application_crypto.c
   session/segment_manager.c
   session/session_api.c
   session/session_sdl.c
@@ -992,8 +1000,10 @@ list(APPEND VNET_HEADERS
   session/transport.h
   session/transport_types.h
   session/application_interface.h
+  session/application_eventing.h
   session/application_local.h
   session/application_namespace.h
+  session/application_crypto.h
   session/session_debug.h
   session/segment_manager.h
   session/mma_template.h
@@ -1387,6 +1397,55 @@ list(APPEND VNET_HEADERS
 list(APPEND VNET_API_FILES
   ip6-nd/ip6_nd.api
   ip6-nd/rd_cp.api
+)
+
+##############################################################################
+# SFDP - StateFul Data Plane Infra
+##############################################################################
+list (APPEND VNET_SOURCES
+  sfdp/lookup/node.c
+  sfdp/lookup/icmp_error_node.c
+  sfdp/lookup/parser.c
+  sfdp/drop/node.c
+  sfdp/format.c
+  sfdp/sfdp.c
+  sfdp/service.c
+  sfdp/cli.c
+  sfdp/api.c
+  sfdp/timer/timer.c
+  sfdp/expiry/expiry.c
+  sfdp/expiry/expiry_cli.c
+  sfdp/callbacks.c
+)
+
+list (APPEND VNET_HEADERS
+  sfdp/sfdp.h
+  sfdp/callbacks.h
+  sfdp/service.h
+  sfdp/sfdp_funcs.h
+  sfdp/sfdp_types_funcs.h
+  sfdp/common.h
+  sfdp/lookup/sfdp_bihashes.h
+  sfdp/lookup/lookup.h
+  sfdp/lookup/lookup_common.h
+  sfdp/lookup/lookup_ip4.h
+  sfdp/lookup/lookup_ip6.h
+  sfdp/lookup/lookup_inlines.h
+  sfdp/lookup/parser.h
+  sfdp/lookup/parser_inlines.h
+  sfdp/timer/timer.h
+  sfdp/expiry/expiry.h
+)
+
+list (APPEND VNET_API_FILES
+  sfdp/sfdp_types.api
+  sfdp/sfdp.api
+)
+
+list (APPEND VNET_MULTIARCH_SOURCES
+  sfdp/lookup/node.c
+  sfdp/lookup/parser.c
+  sfdp/drop/node.c
 )
 
 ##############################################################################

@@ -65,6 +65,7 @@ class QUICTestCase(VppAsfTestCase):
     @classmethod
     def setUpClass(cls):
         cls.extra_vpp_plugin_config.append("plugin quic_plugin.so { enable }")
+        cls.extra_vpp_plugin_config.append("plugin quic_quicly_plugin.so { enable }")
         super(QUICTestCase, cls).setUpClass()
 
     def setUp(self):
@@ -115,8 +116,13 @@ class QUICTestCase(VppAsfTestCase):
         self.ip_t01.add_vpp_config()
         self.ip_t10.add_vpp_config()
         self.logger.debug(self.vapi.cli("show ip fib"))
+        # TODO: refactor test suites to use all crypto cipher suites
+        # self.vapi.cli("quic set crypto api vpp")
+        # self.vapi.cli("quic set crypto api engine-lib")
+        self.logger.debug(self.vapi.cli("show quic"))
 
     def tearDown(self):
+        self.logger.debug(self.vapi.cli("show quic"))
         self.vapi.app_namespace_add_del_v4(
             is_add=0,
             namespace_id=self.server_appns,
@@ -145,6 +151,7 @@ class QUICEchoIntTestCase(QUICTestCase):
 
     test_bytes = " test-bytes"
     extra_vpp_config = ["session", "{", "enable", "poll-main", "}"]
+    vpp_worker_count = 2
 
     def setUp(self):
         super(QUICEchoIntTestCase, self).setUp()
@@ -171,7 +178,6 @@ class QUICEchoIntTestCase(QUICTestCase):
             self.assertNotIn("failed", error)
 
 
-@tag_fixme_vpp_workers
 class QUICEchoIntTransferTestCase(QUICEchoIntTestCase):
     """QUIC Echo Internal Transfer Test Case"""
 
@@ -181,7 +187,6 @@ class QUICEchoIntTransferTestCase(QUICEchoIntTestCase):
         self.client("bytes", "2m")
 
 
-@tag_fixme_vpp_workers
 class QUICEchoIntSerialTestCase(QUICEchoIntTestCase):
     """QUIC Echo Internal Serial Transfer Test Case"""
 
@@ -195,7 +200,6 @@ class QUICEchoIntSerialTestCase(QUICEchoIntTestCase):
         self.client("bytes", "2m")
 
 
-@tag_fixme_vpp_workers
 class QUICEchoIntMStreamTestCase(QUICEchoIntTestCase):
     """QUIC Echo Internal MultiStream Test Case"""
 

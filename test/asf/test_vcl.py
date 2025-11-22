@@ -61,7 +61,7 @@ class VCLAppWorker(Worker):
 class VCLTestCase(VppAsfTestCase):
     """VCL Test Class"""
 
-    session_startup = ["poll-main"]
+    session_startup = ["poll-main", "use-app-socket-api"]
 
     @classmethod
     def setUpClass(cls):
@@ -85,8 +85,8 @@ class VCLTestCase(VppAsfTestCase):
         self.echo_phrase = "Hello, world! Jenny is a friend of mine."
         self.pre_test_sleep = 0.3
         self.post_test_sleep = 1
-        self.sapi_client_sock = ""
-        self.sapi_server_sock = ""
+        self.sapi_client_sock = "default"
+        self.sapi_server_sock = "default"
 
         if os.path.isfile("/tmp/ldp_server_af_unix_socket"):
             os.remove("/tmp/ldp_server_af_unix_socket")
@@ -187,6 +187,8 @@ class VCLTestCase(VppAsfTestCase):
         ip_t01.add_vpp_config()
         ip_t10.add_vpp_config()
         self.logger.debug(self.vapi.cli("show ip fib"))
+        self.sapi_server_sock = "1"
+        self.sapi_client_sock = "2"
 
     def thru_host_stack_tear_down(self):
         self.vapi.app_namespace_add_del_v4(
@@ -244,6 +246,8 @@ class VCLTestCase(VppAsfTestCase):
         ip_t10.add_vpp_config()
         self.logger.debug(self.vapi.cli("show interface addr"))
         self.logger.debug(self.vapi.cli("show ip6 fib"))
+        self.sapi_server_sock = "1"
+        self.sapi_client_sock = "2"
 
     def thru_host_stack_ipv6_tear_down(self):
         self.vapi.app_namespace_add_del_v4(
@@ -316,7 +320,6 @@ class LDPCutThruTestCase(VCLTestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.session_startup = ["poll-main", "use-app-socket-api"]
         super(LDPCutThruTestCase, cls).setUpClass()
 
     @classmethod
@@ -578,6 +581,8 @@ class VCLThruHostStackCLUDPEcho(VCLTestCase):
     def setUp(self):
         super(VCLThruHostStackCLUDPEcho, self).setUp()
 
+        self.sapi_server_sock = "1"
+        self.sapi_client_sock = "2"
         self.thru_host_stack_setup()
         self.pre_test_sleep = 2
         self.timeout = 5
@@ -597,6 +602,98 @@ class VCLThruHostStackCLUDPEcho(VCLTestCase):
             client_args,
         )
 
+    def test_vcl_thru_host_stack_cl_udp_mt_echo(self):
+        """run VCL IPv4 thru host stack CL UDP MT echo test"""
+        server_args = ["-s", self.loop0.local_ip4, "-w", "2"]
+        client_args = ["-c", self.loop0.local_ip4, "-w", "2"]
+        self.thru_host_stack_test(
+            "vcl_test_cl_udp",
+            server_args,
+            "vcl_test_cl_udp",
+            client_args,
+        )
+
+    def show_commands_at_teardown(self):
+        self.logger.debug(self.vapi.cli("show app server"))
+        self.logger.debug(self.vapi.cli("show session verbose"))
+        self.logger.debug(self.vapi.cli("show app mq"))
+
+
+@unittest.skipIf(
+    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+)
+class VCLThruHostStackCLUDPBinds(VCLTestCase):
+    """VCL Thru Host Stack CL UDP Binds"""
+
+    @classmethod
+    def setUpClass(cls):
+        super(VCLThruHostStackCLUDPBinds, cls).setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super(VCLThruHostStackCLUDPBinds, cls).tearDownClass()
+
+    def setUp(self):
+        super(VCLThruHostStackCLUDPBinds, self).setUp()
+
+        self.sapi_server_sock = "default"
+        self.timeout = 5
+
+        self.vapi.session_enable_disable(is_enable=1)
+        self.create_loopback_interfaces(2)
+        for i in self.lo_interfaces:
+            i.admin_up()
+            i.config_ip4()
+
+    def tearDown(self):
+        for i in self.lo_interfaces:
+            i.unconfig_ip4()
+            i.admin_down()
+            i.remove_vpp_config()
+        super(VCLThruHostStackCLUDPBinds, self).tearDown()
+
+    def test_vcl_thru_host_stack_cl_udp_multiple_binds(self):
+        """run VCL IPv4 thru host stack CL UDP multiple binds test"""
+
+        # 2 CL UDP servers bound to the same port but different IPs
+        server1_args = ["-s", self.loop0.local_ip4, "-w", "2"]
+        server2_args = ["-s", self.loop1.local_ip4, "-w", "2"]
+
+        sapi_sock = "%s/app_ns_sockets/%s" % (self.tempdir, self.sapi_server_sock)
+        self.vcl_app_env = {
+            "VCL_APP_SCOPE_GLOBAL": "true",
+            "VCL_VPP_SAPI_SOCKET": sapi_sock,
+        }
+
+        worker_server1 = VCLAppWorker(
+            "vcl_test_cl_udp", server1_args, self.logger, self.vcl_app_env, "server1"
+        )
+        worker_server1.start()
+        self.sleep(0.5)
+
+        worker_server2 = VCLAppWorker(
+            "vcl_test_cl_udp", server2_args, self.logger, self.vcl_app_env, "server2"
+        )
+        worker_server2.start()
+        self.sleep(0.5)
+
+        session_output = self.vapi.cli("show session verbose")
+        self.logger.debug(session_output)
+        self.assertIn(self.loop0.local_ip4, session_output)
+        self.assertIn(self.loop1.local_ip4, session_output)
+        self.assertIn("[U]", session_output)
+        self.assertIn("LISTEN", session_output)
+
+        try:
+            worker_server1.process.send_signal(signal.SIGUSR1)
+            worker_server2.process.send_signal(signal.SIGUSR1)
+        except (AttributeError, OSError) as e:
+            self.logger.warning(f"Failed to send SIGUSR1: {e}")
+
+        self.sleep(0.5)
+
+        worker_server2.join(self.timeout)
+
     def show_commands_at_teardown(self):
         self.logger.debug(self.vapi.cli("show app server"))
         self.logger.debug(self.vapi.cli("show session verbose"))
@@ -611,7 +708,6 @@ class VCLThruHostStackTLS(VCLTestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.session_startup = ["poll-main", "use-app-socket-api"]
         super(VCLThruHostStackTLS, cls).setUpClass()
 
     @classmethod
@@ -753,6 +849,7 @@ class VCLThruHostStackQUIC(VCLTestCase):
     @classmethod
     def setUpClass(cls):
         cls.extra_vpp_plugin_config.append("plugin quic_plugin.so { enable }")
+        cls.extra_vpp_plugin_config.append("plugin quic_quicly_plugin.so { enable }")
         super(VCLThruHostStackQUIC, cls).setUpClass()
 
     @classmethod
@@ -775,6 +872,20 @@ class VCLThruHostStackQUIC(VCLTestCase):
             self.loop0.local_ip4,
             self.server_port,
         ]
+        self.client_bi_dir_multi_stream_quic_test_args = [
+            "-N",
+            "1000",
+            "-B",
+            "-X",
+            "-p",
+            "quic",
+            "-s",
+            "10",
+            "-q",
+            "10",
+            self.loop0.local_ip4,
+            self.server_port,
+        ]
 
     @unittest.skipUnless(config.extended, "part of extended tests")
     def test_vcl_thru_host_stack_quic_uni_dir(self):
@@ -786,6 +897,18 @@ class VCLThruHostStackQUIC(VCLTestCase):
             self.server_quic_args,
             "vcl_test_client",
             self.client_uni_dir_quic_test_args,
+        )
+
+    @unittest.skipUnless(config.extended, "part of extended tests")
+    def test_vcl_thru_host_stack_quic_bi_dir_multi_stream(self):
+        """run VCL thru host stack bi-directional multi stream QUIC test"""
+
+        self.timeout = self.client_uni_dir_quic_timeout
+        self.thru_host_stack_test(
+            "vcl_test_server",
+            self.server_quic_args,
+            "vcl_test_client",
+            self.client_bi_dir_multi_stream_quic_test_args,
         )
 
     def tearDown(self):
@@ -1399,6 +1522,53 @@ class VCLIpv6ThruHostStackEcho(VCLTestCase):
             self.server_ipv6_args,
             "vcl_test_client",
             self.client_ipv6_echo_test_args,
+        )
+
+
+@unittest.skipIf(
+    "hs_apps" in config.excluded_plugins, "Exclude tests requiring hs_apps plugin"
+)
+class VCLCutThruTestCaseBAPI(VCLTestCase):
+    """VCL Cut Thru BAPI Test"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.session_startup = ["poll-main", "use-bapi-socket-api"]
+        super(VCLCutThruTestCaseBAPI, cls).setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super(VCLCutThruTestCaseBAPI, cls).tearDownClass()
+
+    def setUp(self):
+        super(VCLCutThruTestCaseBAPI, self).setUp()
+
+        self.cut_thru_setup()
+        self.client_uni_dir_test_args = [
+            "-N",
+            "1000",
+            self.server_addr,
+            self.server_port,
+        ]
+        self.sapi_client_sock = ""
+        self.sapi_server_sock = ""
+
+    def tearDown(self):
+        super(VCLCutThruTestCaseBAPI, self).tearDown()
+
+    def show_commands_at_teardown(self):
+        self.logger.debug(self.vapi.cli("show session verbose 2"))
+        self.logger.debug(self.vapi.cli("show app mq"))
+
+    def test_vcl_cut_thru_tcp_bapi(self):
+        """run VCL cut thru tcp test bapi"""
+
+        # Single binary api test after switching to app socket api as default
+        self.cut_thru_test(
+            "vcl_test_server",
+            self.server_args,
+            "vcl_test_client",
+            self.client_uni_dir_test_args,
         )
 
 

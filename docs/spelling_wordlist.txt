@@ -26,6 +26,7 @@ alloc
 allocatable
 allocator
 allowlist
+alpn
 Altivec
 amine
 analyse
@@ -250,6 +251,7 @@ det
 dev
 devbind
 dev_iavf
+dev_ige
 dev_octeon
 df
 dhcp
@@ -284,6 +286,8 @@ dpdk
 dpkg
 dpo
 dport
+dropmon
+DROPMON
 dryrun
 DS
 dsa
@@ -483,6 +487,7 @@ ietf
 iface
 ifndef
 igb
+ige
 igmp
 ikev
 Ikev
@@ -505,6 +510,7 @@ Init
 initiatehost
 inline
 inlines
+insmod
 instantiation
 Instantiation
 Integrations
@@ -531,6 +537,8 @@ ipN
 ipsec
 IPsec
 ipsecmb
+ipset
+ipsets
 iptables
 ipv
 iPv
@@ -691,6 +699,7 @@ mldv
 mmap
 modelled
 modernisation
+modprobe
 modularity
 Monroy
 mortem
@@ -770,6 +779,7 @@ nodaemon
 noevaluate
 nonaddress
 nosyslog
+npol
 npt
 npt66
 ns
@@ -897,6 +907,8 @@ Promisc
 proto
 proxying
 ps
+psample
+PSAMPLE
 pseudocode
 Pseudocode
 psp
@@ -1017,12 +1029,17 @@ seatbelt
 seg
 segfault
 selinux
+selog
 semodule
 semver
 setjmp
 settingupenvironment
 setUp
 setUpClass
+sfdp
+SFDP
+sflow
+sFlow
 sfr
 sha
 Shamir
@@ -1046,6 +1063,7 @@ snat
 socketsvr
 socksvr
 sourceNATing
+sp
 spd
 Specialisations
 spinlock
@@ -1067,6 +1085,7 @@ SRv6
 sshd
 ssl
 ssm
+ssvm
 stateful
 Stateful
 statfs
@@ -1126,6 +1145,7 @@ Tahr
 tapcli
 tcp
 tcpcontrolbits
+taskset
 te
 teardown
 tearDown
@@ -1238,6 +1258,7 @@ usergroup
 Usergroup
 Usermode
 username
+USERSOCK
 userspace
 Userspace
 usr
@@ -1383,5 +1404,3 @@ zoomout
 zx
 µs
 oflags
-sflow
-sFlow

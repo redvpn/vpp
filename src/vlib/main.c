@@ -45,8 +45,6 @@
 #include <vlib/stats/stats.h>
 #include <vppinfra/tw_timer_1t_3w_1024sl_ov.h>
 
-#include <vlib/unix/unix.h>
-
 #define VLIB_FRAME_MAGIC (0xabadc0ed)
 
 always_inline u32 *
@@ -258,11 +256,6 @@ vlib_next_frame_change_ownership (vlib_main_t * vm,
   vlib_node_t *node, *next_node;
 
   node = vec_elt (nm->nodes, node_runtime->node_index);
-
-  /* Only internal & input nodes are allowed to call other nodes. */
-  ASSERT (node->type == VLIB_NODE_TYPE_INTERNAL
-	  || node->type == VLIB_NODE_TYPE_INPUT
-	  || node->type == VLIB_NODE_TYPE_PROCESS);
 
   ASSERT (vec_len (node->next_nodes) == node_runtime->n_next_nodes);
 
@@ -632,7 +625,7 @@ static clib_error_t *
 vlib_cli_elog_clear (vlib_main_t * vm,
 		     unformat_input_t * input, vlib_cli_command_t * cmd)
 {
-  elog_reset_buffer (&vlib_global_main.elog_main);
+  elog_reset_buffer (vlib_get_elog_main ());
   return 0;
 }
 
@@ -647,7 +640,7 @@ static clib_error_t *
 elog_save_buffer (vlib_main_t * vm,
 		  unformat_input_t * input, vlib_cli_command_t * cmd)
 {
-  elog_main_t *em = &vlib_global_main.elog_main;
+  elog_main_t *em = vlib_get_elog_main ();
   char *file, *chroot_file;
   clib_error_t *error = 0;
 
@@ -699,7 +692,7 @@ static clib_error_t *
 elog_stop (vlib_main_t * vm,
 	   unformat_input_t * input, vlib_cli_command_t * cmd)
 {
-  elog_main_t *em = &vlib_global_main.elog_main;
+  elog_main_t *em = vlib_get_elog_main ();
 
   em->n_total_events_disable_limit = em->n_total_events;
 
@@ -717,7 +710,7 @@ static clib_error_t *
 elog_restart (vlib_main_t * vm,
 	      unformat_input_t * input, vlib_cli_command_t * cmd)
 {
-  elog_main_t *em = &vlib_global_main.elog_main;
+  elog_main_t *em = vlib_get_elog_main ();
 
   em->n_total_events_disable_limit = ~0;
 
@@ -735,7 +728,7 @@ static clib_error_t *
 elog_resize_command_fn (vlib_main_t * vm,
 			unformat_input_t * input, vlib_cli_command_t * cmd)
 {
-  elog_main_t *em = &vlib_global_main.elog_main;
+  elog_main_t *em = vlib_get_elog_main ();
   u32 tmp;
 
   /* Stop the parade */
@@ -764,7 +757,7 @@ VLIB_CLI_COMMAND (elog_resize_cli, static) = {
 static void
 elog_show_buffer_internal (vlib_main_t * vm, u32 n_events_to_show)
 {
-  elog_main_t *em = &vlib_global_main.elog_main;
+  elog_main_t *em = vlib_get_elog_main ();
   elog_event_t *e, *es;
   f64 dt;
 
@@ -1001,8 +994,7 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      vlib_worker_thread_t *w = vlib_worker_threads
 		+ vm->thread_index;
 
-	      ed = ELOG_TRACK_DATA (&vlib_global_main.elog_main, e,
-				    w->elog_track);
+	      ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
 	      ed->node_name = n->name_elog_string;
 	      ed->vector_length = v;
 	      ed->is_polling = 1;
@@ -1034,11 +1026,10 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      if (PREDICT_FALSE (
 		    vlib_get_first_main ()->elog_trace_graph_dispatch))
 		{
-		  ed = ELOG_TRACK_DATA (&vlib_global_main.elog_main, e,
-					w->elog_track);
-		  ed->node_name = n->name_elog_string;
-		  ed->vector_length = v;
-		  ed->is_polling = 0;
+		ed = ELOG_TRACK_DATA (vlib_get_elog_main (), e, w->elog_track);
+		ed->node_name = n->name_elog_string;
+		ed->vector_length = v;
+		ed->is_polling = 0;
 		}
 	    }
 	}
@@ -1579,6 +1570,11 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 
       cpu_time_now = clib_cpu_time_now ();
 
+      if (vm->file_poll_skip_loops)
+	vm->file_poll_skip_loops--;
+      else
+	vlib_file_poll (vm);
+
       for (vlib_node_type_t nt = 0; nt < VLIB_N_NODE_TYPE; nt++)
 	{
 	  if (node_type_attrs[nt].can_be_polled)
@@ -1599,6 +1595,8 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 		{
 		  vlib_node_runtime_t *n;
 		  n = vec_elt_at_index (nm->nodes_by_type[nt], int_num);
+		  if (n->stop_timer_handle_plus_1)
+		  vlib_node_unschedule (vm, n->node_index);
 		  cpu_time_now = dispatch_node (
 		    vm, n, nt,
 		    /* frame */ 0, VLIB_NODE_DISPATCH_REASON_INTERRUPT,
@@ -1617,11 +1615,14 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 		{
 		  vlib_node_runtime_t *nr =
 		    vlib_node_get_runtime (vm, n->index);
-		  nr->stop_timer_handle_plus_1 = 0;
-		  cpu_time_now = dispatch_node (
-		    vm, nr, VLIB_NODE_TYPE_SCHED,
-		    /* frame */ 0, VLIB_NODE_DISPATCH_REASON_SCHED,
-		    cpu_time_now);
+		  if (nr->stop_timer_handle_plus_1)
+		  {
+		    nr->stop_timer_handle_plus_1 = 0;
+		    cpu_time_now = dispatch_node (
+		      vm, nr, VLIB_NODE_TYPE_SCHED,
+		      /* frame */ 0, VLIB_NODE_DISPATCH_REASON_SCHED,
+		      cpu_time_now);
+		  }
 		}
 	    }
 	  vec_reset_length (nm->sched_node_pending);
@@ -1660,7 +1661,7 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 	  ASSERT (nm->process_restore_current != 0);
 
 	  if (PREDICT_FALSE (vm->elog_trace_graph_dispatch))
-	    ed = ELOG_DATA (&vlib_global_main.elog_main, es);
+	    ed = ELOG_DATA (vlib_get_elog_main (), es);
 
 	  expired_timers = process_expired_timers (expired_timers);
 
@@ -1668,7 +1669,7 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
 
 	  if (PREDICT_FALSE (vm->elog_trace_graph_dispatch))
 	    {
-	      ed = ELOG_DATA (&vlib_global_main.elog_main, ee);
+	      ed = ELOG_DATA (vlib_get_elog_main (), ee);
 	      ed->nready_procs = _vec_len (nm->process_restore_current);
 	    }
 
@@ -1894,8 +1895,8 @@ vlib_main (vlib_main_t * volatile vm, unformat_input_t * input)
 
   /* Reconfigure event log which is enabled very early */
   if (vgm->configured_elog_ring_size &&
-      vgm->configured_elog_ring_size != vgm->elog_main.event_ring_size)
-    elog_resize (&vgm->elog_main, vgm->configured_elog_ring_size);
+      vgm->configured_elog_ring_size != vgm->elog_main->event_ring_size)
+    elog_resize (vgm->elog_main, vgm->configured_elog_ring_size);
   vl_api_set_elog_main (vlib_get_elog_main ());
 
   /* Default name. */
@@ -1975,13 +1976,14 @@ vlib_main (vlib_main_t * volatile vm, unformat_input_t * input)
       goto done;
     }
 
+  vlib_tw_init (vm);
+  vlib_file_poll_init (vm);
+
   /* See unix/main.c; most likely already set up */
   if (vgm->init_functions_called == 0)
     vgm->init_functions_called = hash_create (0, /* value bytes */ 0);
   if ((error = vlib_call_all_init_functions (vm)))
     goto done;
-
-  vlib_tw_init (vm);
 
   vec_validate (nm->process_restore_current, 10);
   vec_validate (nm->process_restore_next, 10);
@@ -2073,6 +2075,7 @@ vlib_worker_thread_fn (void *arg)
   clib_time_init (&vm->clib_time);
   clib_mem_set_heap (w->thread_mheap);
   vlib_tw_init (vm);
+  vlib_file_poll_init (vm);
 
   vm->worker_init_functions_called = hash_create (0, 0);
 
@@ -2100,7 +2103,16 @@ vlib_get_main_not_inline (void)
 elog_main_t *
 vlib_get_elog_main_not_inline ()
 {
-  return &vlib_global_main.elog_main;
+  return vlib_get_elog_main ();
+}
+
+void
+vlib_update_elog_main (elog_main_t *em)
+{
+  vlib_global_main_t *vgm = vlib_get_global_main ();
+
+  vgm->elog_main = em;
+  vl_api_set_elog_main (em);
 }
 
 void

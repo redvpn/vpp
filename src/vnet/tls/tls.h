@@ -80,7 +80,9 @@ STATIC_ASSERT (sizeof (tls_ctx_id_t) <= TRANSPORT_CONN_ID_LEN,
   _ (NO_APP_SESSION, "no-app-session")                                        \
   _ (RESUME, "resume")                                                        \
   _ (HS_DONE, "handshake-done")                                               \
-  _ (ASYNC_RD, "async-read")
+  _ (ASYNC_RD, "async-read")                                                  \
+  _ (SHUTDOWN_TRANSPORT, "shutdown-transport")                                \
+  _ (ASYNC_CERT, "async-cert")
 
 typedef enum tls_conn_flags_bit_
 {
@@ -120,7 +122,11 @@ typedef struct tls_ctx_
   tls_conn_flags_t flags;
   u8 *srv_hostname;
   u32 ckpair_index;
+  u32 ca_trust_index;
   transport_proto_t tls_type;
+  u8 *alpn_list;
+  tls_alpn_proto_t alpn_selected;
+  tls_verify_cfg_t verify_cfg;
 } tls_ctx_t;
 
 typedef struct tls_main_
@@ -146,10 +152,10 @@ typedef struct tls_main_
 typedef struct tls_engine_vft_
 {
   u32 (*ctx_alloc) (void);
-  u32 (*ctx_alloc_w_thread) (u32 thread_index);
+  u32 (*ctx_alloc_w_thread) (clib_thread_index_t thread_index);
   void (*ctx_free) (tls_ctx_t * ctx);
   void *(*ctx_detach) (tls_ctx_t *ctx);
-  u32 (*ctx_attach) (u32 thread_index, void *ctx);
+  u32 (*ctx_attach) (clib_thread_index_t thread_index, void *ctx);
   tls_ctx_t *(*ctx_get) (u32 ctx_index);
   tls_ctx_t *(*ctx_get_w_thread) (u32 ctx_index, u8 thread_index);
   int (*ctx_init_client) (tls_ctx_t * ctx);
@@ -179,6 +185,7 @@ int tls_notify_app_connected (tls_ctx_t * ctx, session_error_t err);
 void tls_notify_app_enqueue (tls_ctx_t * ctx, session_t * app_session);
 void tls_notify_app_io_error (tls_ctx_t *ctx);
 void tls_disconnect_transport (tls_ctx_t * ctx);
+void tls_shutdown_transport (tls_ctx_t *ctx);
 
 void tls_add_postponed_ho_cleanups (u32 ho_index);
 void tls_flush_postponed_ho_cleanups ();

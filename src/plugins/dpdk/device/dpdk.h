@@ -35,7 +35,6 @@
 #include <rte_pci.h>
 #include <ctype.h>
 
-#include <bus_driver.h>
 #include <bus_pci_driver.h>
 #ifdef __linux__
 #include <bus_vmbus_driver.h>
@@ -460,6 +459,9 @@ format_function_t format_dpdk_rte_device;
 vnet_flow_dev_ops_function_t dpdk_flow_ops_fn;
 
 clib_error_t *unformat_rss_fn (unformat_input_t * input, uword * rss_fn);
+
+clib_error_t *dpdk_read_eeprom (vnet_main_t *vnm, vnet_hw_interface_t *hi,
+				vnet_interface_eeprom_t **eeprom);
 
 struct rte_pci_device *dpdk_get_pci_device (const struct rte_eth_dev_info
 					    *info);

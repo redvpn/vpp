@@ -59,7 +59,7 @@ vlib_process_start_switch_stack (vlib_main_t * vm, vlib_process_t * p)
 #ifdef CLIB_SANITIZE_ADDR
   void *stack = p ? (void *) p->stack : vlib_thread_stacks[vm->thread_index];
   u32 stack_bytes =
-    p ? (1ULL < p->log2_n_stack_bytes) : VLIB_THREAD_STACK_SIZE;
+    p ? (1ULL << p->log2_n_stack_bytes) : VLIB_THREAD_STACK_SIZE;
   __sanitizer_start_switch_fiber (&vm->asan_stack_save, stack, stack_bytes);
 #endif
 }
@@ -71,8 +71,9 @@ vlib_process_finish_switch_stack (vlib_main_t * vm)
   const void *bottom_old;
   size_t size_old;
 
-  __sanitizer_finish_switch_fiber (&vm->asan_stack_save, &bottom_old,
+  __sanitizer_finish_switch_fiber (vm->asan_stack_save, &bottom_old,
 				   &size_old);
+  vm->asan_stack_save = NULL;
 #endif
 }
 
@@ -253,7 +254,10 @@ vlib_node_set_interrupt_pending (vlib_main_t *vm, u32 node_index)
   ASSERT (interrupts);
 
   if (vm != vlib_get_main ())
-    clib_interrupt_set_atomic (interrupts, n->runtime_index);
+    {
+      clib_interrupt_set_atomic (interrupts, n->runtime_index);
+      vlib_thread_wakeup (vm->thread_index);
+    }
   else
     clib_interrupt_set (interrupts, n->runtime_index);
 }

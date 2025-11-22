@@ -59,7 +59,7 @@ install(
 add_definitions(-fvisibility=hidden)
 
 # Ensure symbols from cJSON are exported
-set_source_files_properties( cJSON.c jsonformat.c PROPERTIES
+set_source_files_properties( cJSON.c PROPERTIES
   COMPILE_DEFINITIONS " CJSON_API_VISIBILITY " )
 
 ##############################################################################
@@ -80,7 +80,6 @@ set(VPPINFRA_SRCS
   hash.c
   heap.c
   interrupt.c
-  jsonformat.c
   longjmp.S
   macros.c
   maplog.c
@@ -128,11 +127,13 @@ set(VPPINFRA_HEADERS
   bihash_32_8.h
   bihash_40_8.h
   bihash_48_8.h
+  bihash_56_8.h
   bihash_8_8.h
   bihash_8_16.h
   bihash_24_16.h
   bihash_template.c
   bihash_template.h
+  bihash_template_inlines.h
   bihash_vec8_8.h
   bitmap.h
   bitops.h
@@ -168,7 +169,6 @@ set(VPPINFRA_HEADERS
   hash.h
   heap.h
   interrupt.h
-  jsonformat.h
   lb_hash_hash.h
   llist.h
   lock.h
@@ -193,8 +193,8 @@ set(VPPINFRA_HEADERS
   random.h
   random_isaac.h
   rbtree.h
+  ring.h
   serialize.h
-  smp.h
   socket.h
   sparse_vec.h
   stack.h

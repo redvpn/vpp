@@ -188,7 +188,10 @@ typedef enum
   _ (CUSTOM_FIFO_TUNING, "custom-fifo-tuning")                                \
   _ (HALF_OPEN, "half-open")                                                  \
   _ (APP_CLOSED, "app-closed")                                                \
-  _ (IS_CLESS, "connectionless")
+  _ (IS_CLESS, "connectionless")                                              \
+  _ (RX_READY, "rx-ready")                                                    \
+  _ (TPT_INIT_CLOSE, "transport-init-close")                                  \
+  _ (STREAM, "stream")
 
 typedef enum session_flags_bits_
 {
@@ -220,7 +223,7 @@ typedef struct session_
       u32 session_index;
 
       /** Index of the thread that allocated the session */
-      u32 thread_index;
+      clib_thread_index_t thread_index;
     };
   };
 
@@ -389,6 +392,7 @@ typedef enum
   SESSION_CTRL_EVT_TRANSPORT_ATTR_REPLY,
   SESSION_CTRL_EVT_TRANSPORT_CLOSED,
   SESSION_CTRL_EVT_HALF_CLEANUP,
+  SESSION_CTRL_EVT_CONNECT_STREAM,
 } session_evt_type_t;
 
 #define foreach_session_ctrl_evt                                              \
@@ -418,6 +422,7 @@ typedef enum
   _ (APP_WRK_RPC, app_wrk_rpc)                                                \
   _ (TRANSPORT_ATTR, transport_attr)                                          \
   _ (TRANSPORT_ATTR_REPLY, transport_attr_reply)                              \
+  _ (CONNECT_STREAM, connect)                                                 \
 /* Deprecated and will be removed. Use types above */
 #define FIFO_EVENT_APP_RX SESSION_IO_EVT_RX
 #define FIFO_EVENT_APP_TX SESSION_IO_EVT_TX
@@ -521,7 +526,8 @@ STATIC_ASSERT (sizeof (session_dgram_hdr_t) == (SESSION_CONN_ID_LEN + 10),
   _ (LOCAL_CONNECT, "could not connect with local scope")                     \
   _ (WRONG_NS_SECRET, "wrong ns secret")                                      \
   _ (SYSCALL, "system call error")                                            \
-  _ (TRANSPORT_NO_REG, "transport was not registered")
+  _ (TRANSPORT_NO_REG, "transport was not registered")                        \
+  _ (MAX_STREAMS_HIT, "max streams hit")
 
 typedef enum session_error_p_
 {

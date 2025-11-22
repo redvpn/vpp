@@ -132,10 +132,6 @@ ip6_add_interface_routes (vnet_main_t * vnm, u32 sw_if_index,
     .fp_addr.ip6 = *address,
   };
 
-  /* set special routes for the prefix if needed */
-  ip6_add_interface_prefix_routes (im, sw_if_index, fib_index,
-				   address, a->address_length);
-
   pfx.fp_len = 128;
   if (sw_if_index < vec_len (lm->classify_table_index_by_sw_if_index))
     {
@@ -166,6 +162,11 @@ ip6_add_interface_routes (vnet_main_t * vnm, u32 sw_if_index,
 				   &pfx.fp_addr,
 				   sw_if_index, ~0,
 				   1, NULL, FIB_ROUTE_PATH_FLAG_NONE);
+
+  /* set special routes for the prefix if needed */
+  if (a->address_length < 128)
+    ip6_add_interface_prefix_routes (im, sw_if_index, fib_index, address,
+				     a->address_length);
 }
 
 static void
@@ -750,7 +751,7 @@ VLIB_NODE_FN (ip6_load_balance_node) (vlib_main_t * vm,
 {
   vlib_combined_counter_main_t *cm = &load_balance_main.lbm_via_counters;
   u32 n_left, *from;
-  u32 thread_index = vm->thread_index;
+  clib_thread_index_t thread_index = vm->thread_index;
   ip6_main_t *im = &ip6_main;
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
   u16 nexts[VLIB_FRAME_SIZE], *next;
@@ -1311,6 +1312,10 @@ ip6_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	{
 	  vnet_buffer (b[0])->l3_hdr_offset = b[0]->current_data;
 	  vnet_buffer (b[1])->l3_hdr_offset = b[1]->current_data;
+	  b[0]->flags |=
+	    VNET_BUFFER_F_IS_IP6 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
+	  b[1]->flags |=
+	    VNET_BUFFER_F_IS_IP6 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
 
 	  u8 type[2];
 	  type[0] = lm->builtin_protocol_by_ip_protocol[ip[0]->protocol];
@@ -1524,6 +1529,9 @@ ip6_local_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       if (head_of_feature_arc)
 	{
 	  vnet_buffer (b[0])->l3_hdr_offset = b[0]->current_data;
+	  b[0]->flags |=
+	    VNET_BUFFER_F_IS_IP6 | VNET_BUFFER_F_L3_HDR_OFFSET_VALID;
+
 	  u8 type = lm->builtin_protocol_by_ip_protocol[ip->protocol];
 
 	  u32 flags = b[0]->flags;
@@ -1658,7 +1666,6 @@ VLIB_REGISTER_NODE (ip6_local_node) =
   {
     [IP_LOCAL_NEXT_DROP] = "ip6-drop",
     [IP_LOCAL_NEXT_PUNT] = "ip6-punt",
-    [IP_LOCAL_NEXT_UDP_LOOKUP] = "ip6-udp-lookup",
     [IP_LOCAL_NEXT_ICMP] = "ip6-icmp-input",
     [IP_LOCAL_NEXT_REASSEMBLY] = "ip6-local-full-reassembly",
   },
@@ -1781,7 +1788,7 @@ ip6_rewrite_inline_with_gso (vlib_main_t * vm,
 
   n_left_from = frame->n_vectors;
   next_index = node->cached_next_index;
-  u32 thread_index = vm->thread_index;
+  clib_thread_index_t thread_index = vm->thread_index;
 
   while (n_left_from > 0)
     {

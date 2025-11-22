@@ -217,6 +217,17 @@ I:	span
 M:	N/A
 F:	src/vnet/span
 
+VNET StateFul Data Plane
+I:      sfdp
+M:      Mohammed Hawari <mohammed@hawari.fr>
+M:      Ole Troan <otroan@employees.org>
+F:      src/vnet/sfdp/
+
+Plugin StateFul Data Plane Services
+I:      sfdp_services
+M:      Mohammed Hawari <mohammed@hawari.fr>
+F:      src/plugins/sfdp_services
+
 Plugin - Crypto - native
 I:	crypto-native
 M:	Damjan Marion <damarion@cisco.com>
@@ -413,6 +424,11 @@ Plugin - IAVF Device driver
 I:	iavf
 M:	Damjan Marion <damarion@cisco.com>
 F:	src/plugins/dev_iavf/
+
+Plugin - IGE Device driver
+I:	ige
+M:	Damjan Marion <damarion@cisco.com>
+F:	src/plugins/dev_ige/
 
 Plugin - Amazon Elastic Network Adapter (ENA) device driver
 I:	ena
@@ -672,6 +688,7 @@ M:	Dave Wallace <dwallacelf@gmail.com>
 M:	Florin Coras <fcoras@cisco.com>
 Y:	src/plugins/quic/FEATURE.yaml
 F:	src/plugins/quic/
+F:	src/plugins/quic_quicly/
 
 Plugin - snort plugin
 I:	snort
@@ -762,6 +779,13 @@ I:	cnat
 M:	Nathan Skrzypczak <nathan.skrzypczak@gmail.com>
 M:	Neale Ranns <neale@graphiant.com>
 F:	src/plugins/cnat
+
+Plugin - NPol
+I:	npol
+M:	Aloys Augustin <aloaugus@cisco.com>
+M:	Nathan Skrzypczak <nathan.skrzypczak@gmail.com>
+M:	Hedi Bouattour <hedibouattour2010@gmail.com>
+F:	src/plugins/npol/
 
 Plugin - Wireguard
 I:	wireguard
@@ -889,7 +913,13 @@ I:	hs-test
 M:	Florin Coras <fcoras@cisco.com>
 M:	Matus Fabian <matfabia@cisco.com>
 M:	Adrian Villin <avillin@cisco.com>
-F:	extras/hs-test
+F:	test-c/hs-test
+
+Kube test framework
+I:	kube-test
+M:	Florin Coras <fcoras@cisco.com>
+M:	Adrian Villin <avillin@cisco.com>
+F:	test-c/kube-test
 
 THE REST
 I:	misc
@@ -908,3 +938,8 @@ I:	sflow
 M:	Pim van Pelt <pim@ipng.nl>
 M:	Neil McKee <neil.mckee@inmon.com>
 F:	src/plugins/sflow/
+
+Plugin - Shared Elog
+I:	selog
+M:	Mohammed Hawari <mohammed@hawari.fr>
+F:	src/plugins/selog

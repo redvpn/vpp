@@ -200,7 +200,7 @@ app_worker_alloc_wrk_cl_session (app_worker_t *app_wrk, session_t *ls)
 
   s = session_alloc (0 /* listener on main worker */);
   session_set_state (s, SESSION_STATE_LISTENING);
-  s->flags |= SESSION_F_IS_CLESS;
+  s->flags |= SESSION_F_IS_CLESS | SESSION_F_RX_READY;
   s->app_wrk_index = app_wrk->wrk_index;
   ls = session_get_from_handle (lsh);
   s->session_type = ls->session_type;
@@ -409,6 +409,58 @@ app_worker_init_accepted (session_t * s)
   if (app_worker_alloc_session_fifos (sm, s))
     return -1;
 
+  if (application_is_builtin_proxy (app))
+    return app->cb_fns.proxy_write_early_data (s);
+
+  return 0;
+}
+
+static int
+app_worker_alloc_session_fifos_ct (segment_manager_t *sm, session_t *s)
+{
+  svm_fifo_t *rx_fifo = 0, *tx_fifo = 0;
+  int rv;
+
+  if ((rv = segment_manager_alloc_session_fifos_ct (s, sm, s->thread_index,
+						    &rx_fifo, &tx_fifo)))
+    return rv;
+
+  rx_fifo->shr->master_session_index = s->session_index;
+  rx_fifo->vpp_sh = s->handle;
+
+  tx_fifo->shr->master_session_index = s->session_index;
+  tx_fifo->vpp_sh = s->handle;
+
+  s->rx_fifo = rx_fifo;
+  s->tx_fifo = tx_fifo;
+  return 0;
+}
+
+int
+app_worker_init_accepted_ct (session_t *s)
+{
+  app_worker_t *app_wrk;
+  segment_manager_t *sm;
+  session_t *listener;
+  application_t *app;
+
+  listener = listen_session_get_from_handle (s->listener_handle);
+  app_wrk = application_listener_select_worker (listener);
+  if (PREDICT_FALSE (app_worker_mq_is_congested (app_wrk)))
+    return -1;
+
+  s->app_wrk_index = app_wrk->wrk_index;
+  app = application_get (app_wrk->app_index);
+  if (app->cb_fns.fifo_tuning_callback)
+    s->flags |= SESSION_F_CUSTOM_FIFO_TUNING;
+
+  sm = app_worker_get_listen_segment_manager (app_wrk, listener);
+  if (app_worker_alloc_session_fifos_ct (sm, s))
+    return -1;
+
+  if (application_is_builtin_proxy (app))
+    return app->cb_fns.proxy_write_early_data (s);
+
   return 0;
 }
 
@@ -471,7 +523,8 @@ app_worker_connect_notify (app_worker_t * app_wrk, session_t * s,
   session_event_t evt = { .event_type = SESSION_CTRL_EVT_CONNECTED,
 			  .as_u64[0] = s ? s->session_index : ~0,
 			  .as_u64[1] = (u64) opaque << 32 | (u32) err };
-  u32 thread_index = s ? s->thread_index : vlib_get_thread_index ();
+  clib_thread_index_t thread_index =
+    s ? s->thread_index : vlib_get_thread_index ();
 
   app_worker_add_event_custom (app_wrk, thread_index, &evt);
   return 0;
@@ -523,7 +576,9 @@ app_worker_cleanup_notify (app_worker_t * app_wrk, session_t * s,
 {
   session_event_t evt = { .event_type = SESSION_CTRL_EVT_CLEANUP,
 			  .as_u64[0] = (u64) ntf << 32 | s->session_index,
-			  .as_u64[1] = pointer_to_uword (session_cleanup) };
+			  .as_u64[1] = ntf == SESSION_CLEANUP_SESSION ?
+					 pointer_to_uword (session_cleanup) :
+					 0 };
 
   app_worker_add_event_custom (app_wrk, s->thread_index, &evt);
 
@@ -609,6 +664,18 @@ app_worker_connect_session (app_worker_t *app_wrk, session_endpoint_cfg_t *sep,
   sep->app_wrk_index = app_wrk->wrk_index;
 
   return session_open (sep, rsh);
+}
+
+int
+app_worker_connect_stream (app_worker_t *app_wrk, session_endpoint_cfg_t *sep,
+			   session_handle_t *rsh)
+{
+  if (PREDICT_FALSE (app_worker_mq_is_congested (app_wrk)))
+    return SESSION_E_REFUSED;
+
+  sep->app_wrk_index = app_wrk->wrk_index;
+
+  return session_open_stream (sep, rsh);
 }
 
 int
@@ -782,7 +849,8 @@ app_worker_add_event (app_worker_t *app_wrk, session_t *s,
 }
 
 void
-app_worker_add_event_custom (app_worker_t *app_wrk, u32 thread_index,
+app_worker_add_event_custom (app_worker_t *app_wrk,
+			     clib_thread_index_t thread_index,
 			     session_event_t *evt)
 {
   clib_fifo_add1 (app_wrk->wrk_evts[thread_index], *evt);
@@ -832,13 +900,15 @@ app_wrk_send_ctrl_evt (app_worker_t *app_wrk, u8 evt_type, void *msg,
 }
 
 u8
-app_worker_mq_wrk_is_congested (app_worker_t *app_wrk, u32 thread_index)
+app_worker_mq_wrk_is_congested (app_worker_t *app_wrk,
+				clib_thread_index_t thread_index)
 {
   return app_wrk->wrk_mq_congested[thread_index] > 0;
 }
 
 void
-app_worker_set_mq_wrk_congested (app_worker_t *app_wrk, u32 thread_index)
+app_worker_set_mq_wrk_congested (app_worker_t *app_wrk,
+				 clib_thread_index_t thread_index)
 {
   ASSERT (thread_index == vlib_get_thread_index ());
   if (!app_wrk->wrk_mq_congested[thread_index])
@@ -849,7 +919,8 @@ app_worker_set_mq_wrk_congested (app_worker_t *app_wrk, u32 thread_index)
 }
 
 void
-app_worker_unset_wrk_mq_congested (app_worker_t *app_wrk, u32 thread_index)
+app_worker_unset_wrk_mq_congested (app_worker_t *app_wrk,
+				   clib_thread_index_t thread_index)
 {
   clib_atomic_fetch_sub_relax (&app_wrk->mq_congested, 1);
   ASSERT (thread_index == vlib_get_thread_index ());
@@ -870,9 +941,8 @@ format_app_worker_listener (u8 * s, va_list * args)
   if (!app_wrk)
     {
       if (verbose)
-	s = format (s, "%-" SESSION_CLI_ID_LEN "s%-25s%-10s%-15s%-15s%-10s",
-		    "Connection", "App", "Wrk", "API Client", "ListenerID",
-		    "SegManager");
+	s = format (s, "%-" SESSION_CLI_ID_LEN "s%-25s%-10s%-10s",
+		    "Connection", "App", "Wrk", "SegMngr");
       else
 	s = format (s, "%-" SESSION_CLI_ID_LEN "s%-25s%-10s", "Connection",
 		    "App", "Wrk");
@@ -888,12 +958,12 @@ format_app_worker_listener (u8 * s, va_list * args)
     {
       u8 *buf;
       buf = format (0, "%u(%u)", app_wrk->wrk_map_index, app_wrk->wrk_index);
-      s = format (s, "%-" SESSION_CLI_ID_LEN "v%-25v%-10v%-15u%-15u%-10u", str,
-		  app_name, buf, app_wrk->api_client_index, handle, sm_index);
+      s = format (s, "%-" SESSION_CLI_ID_LEN "v%-25v%-10v%-10u", str, app_name,
+		  buf, sm_index);
       vec_free (buf);
     }
   else
-    s = format (s, "%-" SESSION_CLI_ID_LEN "v%-25v%=10u", str, app_name,
+    s = format (s, "%-" SESSION_CLI_ID_LEN "v%-25v%-10u", str, app_name,
 		app_wrk->wrk_map_index);
 
   vec_free (str);
@@ -905,14 +975,29 @@ u8 *
 format_app_worker (u8 * s, va_list * args)
 {
   app_worker_t *app_wrk = va_arg (*args, app_worker_t *);
-  u32 indent = 1;
+  u32 verbose = va_arg (*args, u32);
+  u32 sm_index, indent = format_get_indent (s);
+  segment_manager_t *sm;
+  u64 handle;
 
   s = format (s,
-	      "%U wrk-index %u app-index %u map-index %u "
+	      "wrk-index %u app-index %u map-index %u "
 	      "api-client-index %d mq-cong %u\n",
-	      format_white_space, indent, app_wrk->wrk_index,
-	      app_wrk->app_index, app_wrk->wrk_map_index,
+	      app_wrk->wrk_index, app_wrk->app_index, app_wrk->wrk_map_index,
 	      app_wrk->api_client_index, app_wrk->mq_congested);
+
+  if (verbose > 1)
+    {
+      sm = segment_manager_get (app_wrk->connects_seg_manager);
+      s = format (s, "%Usegment managers:\n%U%U", format_white_space, indent,
+		  format_white_space, indent, format_segment_manager, sm,
+		  1 /* verbose */);
+      hash_foreach (handle, sm_index, app_wrk->listeners_table, ({
+		      sm = segment_manager_get (sm_index);
+		      s = format (s, "%U%U\n", format_white_space, indent,
+				  format_segment_manager, sm, 1 /* verbose */);
+		    }));
+    }
   return s;
 }
 

@@ -77,10 +77,7 @@ unix_main_init (vlib_main_t * vm)
   return 0;
 }
 
-VLIB_INIT_FUNCTION (unix_main_init) =
-{
-  .runs_before = VLIB_INITS ("unix_input_init"),
-};
+VLIB_INIT_FUNCTION (unix_main_init);
 
 static int
 unsetup_signal_handlers (int sig)
@@ -389,6 +386,7 @@ unix_config (vlib_main_t * vm, unformat_input_t * input)
   clib_error_t *error = 0;
   gid_t gid;
   int pidfd = -1;
+  int use_current_dir = 0;
 
   /* Defaults */
   um->cli_pager_buffer_limit = UNIX_CLI_DEFAULT_PAGER_LIMIT;
@@ -412,6 +410,8 @@ unix_config (vlib_main_t * vm, unformat_input_t * input)
       else
 	if (unformat (input, "cli-listen %s", &um->cli_listen_socket.config))
 	;
+      else if (unformat (input, "use-current-dir"))
+	use_current_dir = 1;
       else if (unformat (input, "runtime-dir %s", &um->runtime_dir))
 	;
       else if (unformat (input, "cli-line-mode"))
@@ -499,6 +499,13 @@ unix_config (vlib_main_t * vm, unformat_input_t * input)
       else
 	return clib_error_return (0, "unknown input `%U'",
 				  format_unformat_error, input);
+    }
+
+  if (use_current_dir)
+    {
+      char cwd[PATH_MAX];
+      if (getcwd (cwd, PATH_MAX))
+	um->runtime_dir = format (um->runtime_dir, "%s%c", cwd, 0);
     }
 
   if (um->runtime_dir == 0)
@@ -670,7 +677,7 @@ thread0 (uword arg)
 
   vlib_process_finish_switch_stack (vm);
 
-  unformat_init_command_line (&input, (char **) vgm->argv);
+  unformat_init_vector (&input, vec_dup (vgm->startup_config));
   i = vlib_main (vm, &input);
   unformat_free (&input);
 
@@ -698,7 +705,7 @@ vlib_thread_stack_init (uword thread_index)
 #endif
 
 int
-vlib_unix_main (int argc, char *argv[])
+vlib_unix_main (int argc, char *argv[], u8 *startup_config)
 {
   vlib_global_main_t *vgm = vlib_get_global_main ();
   vlib_main_t *vm = vlib_get_first_main (); /* one and only time for this! */
@@ -726,15 +733,18 @@ vlib_unix_main (int argc, char *argv[])
     vgm->exec_path = vgm->name = argv[0];
 
   vgm->argv = (u8 **) argv;
+  vgm->startup_config = startup_config;
 
   clib_time_init (&vm->clib_time);
 
   /* Turn on the event logger at the first possible moment */
   vgm->configured_elog_ring_size = 128 << 10;
-  elog_init (vlib_get_elog_main (), vgm->configured_elog_ring_size);
-  elog_enable_disable (vlib_get_elog_main (), 1);
+  vgm->elog_main =
+    clib_mem_alloc_aligned (sizeof (elog_main_t), CLIB_CACHE_LINE_BYTES);
+  elog_init (vgm->elog_main, vgm->configured_elog_ring_size);
+  elog_enable_disable (vgm->elog_main, 1);
 
-  unformat_init_command_line (&input, (char **) vgm->argv);
+  unformat_init_vector (&input, vec_dup (startup_config));
   if ((e = vlib_plugin_config (vm, &input)))
     {
       clib_error_report (e);
@@ -746,7 +756,7 @@ vlib_unix_main (int argc, char *argv[])
   if (i)
     return i;
 
-  unformat_init_command_line (&input, (char **) vgm->argv);
+  unformat_init_vector (&input, vec_dup (startup_config));
   if (vgm->init_functions_called == 0)
     vgm->init_functions_called = hash_create (0, /* value bytes */ 0);
   e = vlib_call_all_config_functions (vm, &input, 1 /* early */ );

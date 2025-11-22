@@ -21,7 +21,7 @@
 static tls_main_t tls_main;
 tls_engine_vft_t *tls_vfts;
 
-void tls_disconnect (u32 ctx_handle, u32 thread_index);
+void tls_disconnect (u32 ctx_handle, clib_thread_index_t thread_index);
 
 void
 tls_disconnect_transport (tls_ctx_t * ctx)
@@ -33,6 +33,18 @@ tls_disconnect_transport (tls_ctx_t * ctx)
 
   if (vnet_disconnect_session (&a))
     clib_warning ("disconnect returned");
+}
+
+void
+tls_shutdown_transport (tls_ctx_t *ctx)
+{
+  vnet_shutdown_args_t a = {
+    .handle = ctx->tls_session_handle,
+    .app_index = ctx->ts_app_index,
+  };
+
+  if (vnet_shutdown_session (&a))
+    clib_warning ("shutdown returned");
 }
 
 crypto_engine_type_t
@@ -90,6 +102,13 @@ tls_add_app_q_evt (app_worker_t *app_wrk, session_t *app_session)
 {
   app_worker_add_event (app_wrk, app_session, SESSION_IO_EVT_RX);
   return 0;
+}
+
+tls_alpn_proto_t
+tls_get_alpn_selected (u32 ctx_handle, clib_thread_index_t thread_index)
+{
+  tls_ctx_t *ctx = tls_ctx_get_w_thread (ctx_handle, thread_index);
+  return ctx->alpn_selected;
 }
 
 u32
@@ -629,7 +648,9 @@ tls_connect (transport_endpoint_cfg_t * tep)
   tls_ctx_t *ctx;
   u32 ctx_index;
   transport_endpt_ext_cfg_t *ext_cfg;
-  int rv;
+  int rv, i;
+  u8 *p;
+  const tls_alpn_proto_id_t *alpn_proto;
 
   sep = (session_endpoint_cfg_t *) tep;
   ext_cfg = session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_CRYPTO);
@@ -655,12 +676,20 @@ tls_connect (transport_endpoint_cfg_t * tep)
   ctx->tcp_is_ip4 = sep->is_ip4;
   ctx->tls_type = sep->transport_proto;
   ctx->ckpair_index = ccfg->ckpair_index;
+  ctx->ca_trust_index = ccfg->ca_trust_index;
   ctx->c_proto = TRANSPORT_PROTO_TLS;
   ctx->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
   if (ccfg->hostname[0])
     {
       ctx->srv_hostname = format (0, "%s", ccfg->hostname);
       vec_terminate_c_string (ctx->srv_hostname);
+    }
+  for (i = 0; i < sizeof (ccfg->alpn_protos) && ccfg->alpn_protos[i]; i++)
+    {
+      alpn_proto = &tls_alpn_proto_ids[ccfg->alpn_protos[i]];
+      vec_add2 (ctx->alpn_list, p, alpn_proto->len + 1);
+      *p++ = alpn_proto->len;
+      clib_memcpy_fast (p, alpn_proto->base, alpn_proto->len);
     }
 
   ctx->tls_ctx_engine = engine_type;
@@ -684,7 +713,20 @@ tls_connect (transport_endpoint_cfg_t * tep)
 }
 
 void
-tls_disconnect (u32 ctx_handle, u32 thread_index)
+tls_shutdown (u32 ctx_handle, clib_thread_index_t thread_index)
+{
+  tls_ctx_t *ctx;
+
+  TLS_DBG (1, "Disconnecting %x", ctx_handle);
+
+  ctx = tls_ctx_get (ctx_handle);
+  ctx->flags |= TLS_CONN_F_APP_CLOSED;
+  ctx->flags |= TLS_CONN_F_SHUTDOWN_TRANSPORT;
+  tls_ctx_app_close (ctx);
+}
+
+void
+tls_disconnect (u32 ctx_handle, clib_thread_index_t thread_index)
 {
   tls_ctx_t *ctx;
 
@@ -712,7 +754,9 @@ tls_start_listen (u32 app_listener_index, transport_endpoint_cfg_t *tep)
   tls_ctx_t *lctx;
   u32 lctx_index;
   transport_endpt_ext_cfg_t *ext_cfg;
-  int rv;
+  int rv, i;
+  u8 *p;
+  const tls_alpn_proto_id_t *alpn_proto;
 
   sep = (session_endpoint_cfg_t *) tep;
   ext_cfg = session_endpoint_get_ext_cfg (sep, TRANSPORT_ENDPT_EXT_CFG_CRYPTO);
@@ -762,6 +806,13 @@ tls_start_listen (u32 app_listener_index, transport_endpoint_cfg_t *tep)
   lctx->ckpair_index = ccfg->ckpair_index;
   lctx->c_s_index = app_listener_index;
   lctx->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
+  for (i = 0; i < sizeof (ccfg->alpn_protos) && ccfg->alpn_protos[i]; i++)
+    {
+      alpn_proto = &tls_alpn_proto_ids[ccfg->alpn_protos[i]];
+      vec_add2 (lctx->alpn_list, p, alpn_proto->len + 1);
+      *p++ = alpn_proto->len;
+      clib_memcpy_fast (p, alpn_proto->base, alpn_proto->len);
+    }
 
   if (tls_vfts[engine_type].ctx_start_listen (lctx))
     {
@@ -820,7 +871,7 @@ tls_stop_listen (u32 lctx_index)
 }
 
 transport_connection_t *
-tls_connection_get (u32 ctx_index, u32 thread_index)
+tls_connection_get (u32 ctx_index, clib_thread_index_t thread_index)
 {
   tls_ctx_t *ctx;
   ctx = tls_ctx_get_w_thread (ctx_index, thread_index);
@@ -959,7 +1010,7 @@ u8 *
 format_tls_connection (u8 * s, va_list * args)
 {
   u32 ctx_index = va_arg (*args, u32);
-  u32 thread_index = va_arg (*args, u32);
+  clib_thread_index_t thread_index = va_arg (*args, u32);
   u32 verbose = va_arg (*args, u32);
   tls_ctx_t *ctx;
 
@@ -992,29 +1043,43 @@ format_tls_listener (u8 * s, va_list * args)
   return s;
 }
 
+static u8 *
+format_tls_ho_conn_id (u8 *s, va_list *args)
+{
+  tls_ctx_t *ho_ctx = va_arg (*args, tls_ctx_t *);
+
+  s = format (s, "[%d:%d][%s] half-open app_wrk %u engine %u ts %d:%d",
+	      ho_ctx->c_thread_index, ho_ctx->c_s_index, "TLS",
+	      ho_ctx->parent_app_wrk_index, ho_ctx->tls_ctx_engine,
+	      session_thread_from_handle (ho_ctx->tls_session_handle),
+	      session_index_from_handle (ho_ctx->tls_session_handle));
+  return s;
+}
+
 u8 *
-format_tls_half_open (u8 * s, va_list * args)
+format_tls_half_open (u8 *s, va_list *args)
 {
   u32 ho_index = va_arg (*args, u32);
   u32 __clib_unused thread_index = va_arg (*args, u32);
-  u32 __clib_unused verbose = va_arg (*args, u32);
-  session_t *tcp_ho;
+  u32 verbose = va_arg (*args, u32);
   tls_ctx_t *ho_ctx;
 
   ho_ctx = tls_ctx_half_open_get (ho_index);
 
-  tcp_ho = session_get_from_handle (ho_ctx->tls_session_handle);
-  s = format (s, "[%d:%d][%s] half-open app_wrk %u engine %u ts %d:%d",
-	      ho_ctx->c_thread_index, ho_ctx->c_s_index, "TLS",
-	      ho_ctx->parent_app_wrk_index, ho_ctx->tls_ctx_engine,
-	      tcp_ho->thread_index, tcp_ho->session_index);
+  s = format (s, "%-" SESSION_CLI_ID_LEN "U", format_tls_ho_conn_id, ho_ctx);
+  if (verbose)
+    s = format (s, "%-" SESSION_CLI_STATE_LEN "s",
+		(ho_ctx->tls_session_handle == SESSION_INVALID_HANDLE) ?
+		  (ho_ctx->flags & TLS_CONN_F_HO_DONE) ? "CLOSED" :
+							 "CLOSED-PNDG" :
+		  "CONNECTING");
 
   return s;
 }
 
 static void
-tls_transport_endpoint_get (u32 ctx_handle, u32 thread_index,
-			    transport_endpoint_t * tep, u8 is_lcl)
+tls_transport_endpoint_get (u32 ctx_handle, clib_thread_index_t thread_index,
+			    transport_endpoint_t *tep, u8 is_lcl)
 {
   tls_ctx_t *ctx = tls_ctx_get_w_thread (ctx_handle, thread_index);
   session_t *ts;
@@ -1086,6 +1151,7 @@ tls_enable (vlib_main_t * vm, u8 is_en)
 static const transport_proto_vft_t tls_proto = {
   .enable = tls_enable,
   .connect = tls_connect,
+  .half_close = tls_shutdown,
   .close = tls_disconnect,
   .start_listen = tls_start_listen,
   .stop_listen = tls_stop_listen,
@@ -1099,6 +1165,7 @@ static const transport_proto_vft_t tls_proto = {
   .format_listener = format_tls_listener,
   .get_transport_endpoint = tls_transport_endpoint_get,
   .get_transport_listener_endpoint = tls_transport_listener_endpoint_get,
+  .get_alpn_selected = tls_get_alpn_selected,
   .transport_options = {
     .name = "tls",
     .short_name = "J",
@@ -1179,7 +1246,7 @@ dtls_half_open_get (u32 ho_index)
 }
 
 static void
-dtls_cleanup_callback (u32 ctx_index, u32 thread_index)
+dtls_cleanup_callback (u32 ctx_index, clib_thread_index_t thread_index)
 {
   /* No op */
 }
@@ -1228,6 +1295,7 @@ static const transport_proto_vft_t dtls_proto = {
   .format_listener = format_tls_listener,
   .get_transport_endpoint = tls_transport_endpoint_get,
   .get_transport_listener_endpoint = tls_transport_listener_endpoint_get,
+  .get_alpn_selected = tls_get_alpn_selected,
   .transport_options = {
     .name = "dtls",
     .short_name = "D",
@@ -1274,7 +1342,8 @@ tls_init (vlib_main_t * vm)
 			       FIB_PROTOCOL_IP4, ~0);
   transport_register_protocol (TRANSPORT_PROTO_DTLS, &dtls_proto,
 			       FIB_PROTOCOL_IP6, ~0);
-  return 0;
+
+    return 0;
 }
 
 VLIB_INIT_FUNCTION (tls_init);

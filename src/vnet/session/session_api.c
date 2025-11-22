@@ -485,6 +485,10 @@ mq_send_session_bound_cb (u32 app_wrk_index, u32 api_context,
       m.rx_fifo = fifo_segment_fifo_offset (wrk_ls->rx_fifo);
       m.tx_fifo = fifo_segment_fifo_offset (wrk_ls->tx_fifo);
       m.segment_handle = session_segment_handle (wrk_ls);
+
+      /* Keep pointer to app session */
+      wrk_ls->rx_fifo->app_session_index = api_context;
+      wrk_ls->tx_fifo->app_session_index = api_context;
     }
 
 snd_msg:
@@ -517,7 +521,7 @@ mq_send_session_migrate_cb (session_t * s, session_handle_t new_sh)
   fifo_segment_t *eq_seg;
   app_worker_t *app_wrk;
   application_t *app;
-  u32 thread_index;
+  clib_thread_index_t thread_index;
 
   thread_index = session_thread_from_handle (new_sh);
   app_wrk = app_worker_get (s->app_wrk_index);

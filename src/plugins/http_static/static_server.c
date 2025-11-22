@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <http/http_content_types.h>
+#include <http/http_status_codes.h>
 
 /** @file static_server.c
  *  Static http server, sufficient to serve .html / .css / .js content.
@@ -32,7 +33,7 @@
 hss_main_t hss_main;
 
 static int file_handler_discard_body (hss_session_t *hs, session_t *ts);
-static int url_handler_wait_body (hss_session_t *hs, session_t *ts);
+static int url_handler_read_body (hss_session_t *hs, session_t *ts);
 
 static int
 hss_add_header (hss_session_t *hs, http_header_name_t name, const char *value,
@@ -66,8 +67,21 @@ hss_add_header (hss_session_t *hs, http_header_name_t name, const char *value,
   return 0;
 }
 
+static_always_inline void
+hss_confirm_data_read (hss_session_t *hs, u32 n_last_deq)
+{
+  session_t *ts;
+
+  ts = session_get (hs->vpp_session_index, hs->thread_index);
+  if (svm_fifo_needs_deq_ntf (ts->rx_fifo, n_last_deq))
+    {
+      svm_fifo_clear_deq_ntf (ts->rx_fifo);
+      session_program_transport_io_evt (ts->handle, SESSION_IO_EVT_RX);
+    }
+}
+
 static hss_session_t *
-hss_session_alloc (u32 thread_index)
+hss_session_alloc (clib_thread_index_t thread_index)
 {
   hss_main_t *hsm = &hss_main;
   hss_session_t *hs;
@@ -82,7 +96,7 @@ hss_session_alloc (u32 thread_index)
 }
 
 __clib_export hss_session_t *
-hss_session_get (u32 thread_index, u32 hs_index)
+hss_session_get (clib_thread_index_t thread_index, u32 hs_index)
 {
   hss_main_t *hsm = &hss_main;
   if (pool_is_free_index (hsm->sessions[thread_index], hs_index))
@@ -121,6 +135,7 @@ hss_session_disconnect_transport (hss_session_t *hs)
 static void
 start_send_data (hss_session_t *hs, http_status_code_t status)
 {
+  hss_main_t *hsm = &hss_main;
   http_msg_t msg;
   session_t *ts;
   u32 n_enq;
@@ -128,6 +143,9 @@ start_send_data (hss_session_t *hs, http_status_code_t status)
   int rv;
 
   ts = session_get (hs->vpp_session_index, hs->thread_index);
+
+  if (hsm->debug_level > 0)
+    clib_warning ("status code: %U", format_http_status_code, status);
 
   msg.type = HTTP_MSG_REPLY;
   msg.code = status;
@@ -291,7 +309,8 @@ try_url_handler (hss_session_t *hs)
   hss_url_handler_args_t args = {};
   uword *p, *url_table;
   session_t *ts;
-  u8 *data = 0, *target_path;
+  u32 max_deq;
+  u8 *target_path;
   int rv;
 
   target_path = hs->target_path;
@@ -313,18 +332,42 @@ try_url_handler (hss_session_t *hs)
   if (!p)
     return -1;
 
+  hs->rx_buff = 0;
+
   /* Read request body */
   if (hs->left_recv)
     {
-      ts = session_get (hs->vpp_session_index, hs->thread_index);
-      if (svm_fifo_max_dequeue (ts->rx_fifo) < hs->left_recv)
+      hss_listener_t *l = hss_listener_get (hs->listener_index);
+      if (hs->left_recv > l->rx_buff_thresh)
 	{
-	  hs->read_body_handler = url_handler_wait_body;
+	  /* TODO: large body (not buffered in memory) */
+	  clib_warning ("data length %u above threshold %u", hs->left_recv,
+			l->rx_buff_thresh);
+	  hs->left_recv = 0;
+	  start_send_data (hs, HTTP_STATUS_INTERNAL_ERROR);
+	  hss_session_disconnect_transport (hs);
 	  return 0;
 	}
-      vec_validate (data, hs->left_recv - 1);
-      rv = svm_fifo_dequeue (ts->rx_fifo, hs->left_recv, data);
+      hs->rx_buff_offset = 0;
+      vec_validate (hs->rx_buff, hs->left_recv - 1);
+      ts = session_get (hs->vpp_session_index, hs->thread_index);
+      max_deq = svm_fifo_max_dequeue (ts->rx_fifo);
+      if (max_deq < hs->left_recv)
+	{
+	  hs->read_body_handler = url_handler_read_body;
+	  if (max_deq == 0)
+	    return 0;
+	  rv = svm_fifo_dequeue (ts->rx_fifo, max_deq, hs->rx_buff);
+	  ASSERT (rv == max_deq);
+	  hs->rx_buff_offset = max_deq;
+	  hs->left_recv -= max_deq;
+	  hss_confirm_data_read (hs, max_deq);
+	  return 0;
+	}
+      rv = svm_fifo_dequeue (ts->rx_fifo, hs->left_recv,
+			     hs->rx_buff + hs->rx_buff_offset);
       ASSERT (rv == hs->left_recv);
+      hss_confirm_data_read (hs, hs->left_recv);
       hs->left_recv = 0;
     }
 
@@ -338,13 +381,13 @@ try_url_handler (hss_session_t *hs)
 
   args.req_type = hs->rt;
   args.query = hs->target_query;
-  args.req_data = data;
+  args.req_data = hs->rx_buff;
   args.sh.thread_index = hs->thread_index;
   args.sh.session_index = hs->session_index;
 
   rv = ((hss_url_handler_fn) p[0]) (&args);
 
-  vec_free (data);
+  vec_free (hs->rx_buff);
 
   /* Wait for data from handler */
   if (rv == HSS_URL_HANDLER_ASYNC)
@@ -391,12 +434,7 @@ static u32
 try_index_file (hss_listener_t *l, hss_session_t *hs, u8 *path)
 {
   hss_main_t *hsm = &hss_main;
-  u8 *port_str = 0, *redirect;
-  transport_endpoint_t endpt;
-  transport_proto_t proto;
-  int print_port = 0;
-  u16 local_port;
-  session_t *ts;
+  u8 *redirect;
   u32 plen;
 
   /* Remove the trailing space */
@@ -420,28 +458,12 @@ try_index_file (hss_listener_t *l, hss_session_t *hs, u8 *path)
    */
   vec_delete (path, vec_len (l->www_root) - 1, 0);
 
-  ts = session_get (hs->vpp_session_index, hs->thread_index);
-  session_get_endpoint (ts, &endpt, 1 /* is_local */);
-
-  local_port = clib_net_to_host_u16 (endpt.port);
-  proto = session_type_transport_proto (ts->session_type);
-
-  if ((proto == TRANSPORT_PROTO_TCP && local_port != 80) ||
-      (proto == TRANSPORT_PROTO_TLS && local_port != 443))
-    {
-      print_port = 1;
-      port_str = format (0, ":%u", (u32) local_port);
-    }
-
-  redirect =
-    format (0, "http%s://%U%s%s", proto == TRANSPORT_PROTO_TLS ? "s" : "",
-	    format_ip46_address, &endpt.ip, endpt.is_ip4,
-	    print_port ? port_str : (u8 *) "", path);
+  redirect = format (0, "http%s://%s%s",
+		     l->flags & HSS_LISTENER_F_NEED_CRYPTO ? "s" : "",
+		     hs->authority, path);
 
   if (hsm->debug_level > 0)
     clib_warning ("redirect: %s", redirect);
-
-  vec_free (port_str);
 
   if (hss_add_header (hs, HTTP_HEADER_LOCATION, (const char *) redirect,
 		      vec_len (redirect)))
@@ -482,9 +504,11 @@ try_file_handler (hss_session_t *hs)
 	  svm_fifo_dequeue_drop (ts->rx_fifo, max_dequeue);
 	  hs->left_recv -= max_dequeue;
 	  hs->read_body_handler = file_handler_discard_body;
+	  hss_confirm_data_read (hs, max_dequeue);
 	  return 0;
 	}
       svm_fifo_dequeue_drop (ts->rx_fifo, hs->left_recv);
+      hss_confirm_data_read (hs, hs->left_recv);
       hs->left_recv = 0;
     }
 
@@ -572,7 +596,7 @@ handle_request (hss_session_t *hs)
 
   l = hss_listener_get (hs->listener_index);
 
-  if (hs->left_recv > l->max_body_size)
+  if (hs->left_recv > l->max_req_body_size)
     {
       start_send_data (hs, HTTP_STATUS_CONTENT_TOO_LARGE);
       hss_session_disconnect_transport (hs);
@@ -599,26 +623,29 @@ file_handler_discard_body (hss_session_t *hs, session_t *ts)
   to_discard = clib_min (max_dequeue, hs->left_recv);
   svm_fifo_dequeue_drop (ts->rx_fifo, to_discard);
   hs->left_recv -= to_discard;
+  hss_confirm_data_read (hs, to_discard);
   if (hs->left_recv == 0)
     return try_file_handler (hs);
   return 0;
 }
 
 static int
-url_handler_wait_body (hss_session_t *hs, session_t *ts)
+url_handler_read_body (hss_session_t *hs, session_t *ts)
 {
-  /* TODO: add support for large content (buffer or stream data) */
-  if (svm_fifo_max_dequeue (ts->rx_fifo) < hs->left_recv)
-    {
-      clib_warning ("not all data in fifo, max deq %u, left recv %u",
-		    svm_fifo_max_dequeue (ts->rx_fifo), hs->left_recv);
-      hs->left_recv = 0;
-      start_send_data (hs, HTTP_STATUS_INTERNAL_ERROR);
-      hss_session_disconnect_transport (hs);
-      return 0;
-    }
-  hs->left_recv = 0;
-  return try_url_handler (hs);
+  u32 max_dequeue, to_read;
+  int rv;
+
+  max_dequeue = svm_fifo_max_dequeue (ts->rx_fifo);
+  to_read = clib_min (max_dequeue, hs->left_recv);
+  rv =
+    svm_fifo_dequeue (ts->rx_fifo, to_read, hs->rx_buff + hs->rx_buff_offset);
+  ASSERT (rv == to_read);
+  hs->rx_buff_offset += to_read;
+  hs->left_recv -= to_read;
+  hss_confirm_data_read (hs, to_read);
+  if (hs->left_recv == 0)
+    return try_url_handler (hs);
+  return 0;
 }
 
 static int
@@ -642,6 +669,7 @@ hss_ts_rx_callback (session_t *ts)
   hs->data_len = 0;
   vec_free (hs->target_path);
   vec_free (hs->target_query);
+  vec_free (hs->authority);
   http_init_headers_ctx (&hs->resp_headers, hs->headers_buf,
 			 vec_len (hs->headers_buf));
 
@@ -661,6 +689,21 @@ hss_ts_rx_callback (session_t *ts)
 
   hs->rt = msg.method_type;
 
+  /* Read authority */
+  if (msg.data.target_authority_len)
+    {
+      vec_validate (hs->authority, msg.data.target_authority_len - 1);
+      rv = svm_fifo_peek (ts->rx_fifo, msg.data.target_authority_offset,
+			  msg.data.target_authority_len, hs->authority);
+      ASSERT (rv == msg.data.target_authority_len);
+    }
+  else
+    {
+      /* Mandatory Host header was missing in HTTP/1.1 request */
+      start_send_data (hs, HTTP_STATUS_BAD_REQUEST);
+      vec_add1 (hs->authority, 0);
+      goto err_done;
+    }
   /* Read target path */
   if (msg.data.target_path_len)
     {
@@ -842,6 +885,7 @@ hss_ts_cleanup (session_t *s, session_cleanup_ntf_t ntf)
   hs->free_data = 0;
   vec_free (hs->headers_buf);
   vec_free (hs->path);
+  vec_free (hs->authority);
   vec_free (hs->target_path);
   vec_free (hs->target_query);
 
@@ -939,10 +983,13 @@ hss_listen (hss_listener_t *l, session_handle_t *lh)
 
   if (need_crypto)
     {
+      l->flags |= HSS_LISTENER_F_NEED_CRYPTO;
       ext_cfg = session_endpoint_add_ext_cfg (
 	&a->sep_ext, TRANSPORT_ENDPT_EXT_CFG_CRYPTO,
 	sizeof (transport_endpt_crypto_cfg_t));
       ext_cfg->crypto.ckpair_index = hsm->ckpair_index;
+      if (l->flags & HSS_LISTENER_F_HTTP1_ONLY)
+	ext_cfg->crypto.alpn_protos[0] = TLS_ALPN_PROTO_HTTP_1_1;
     }
 
   if (!(rv = vnet_listen (a)))
@@ -1081,8 +1128,10 @@ hss_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
 
   l->cache_size = 10 << 20;
   l->max_age = HSS_DEFAULT_MAX_AGE;
-  l->max_body_size = HSS_DEFAULT_MAX_BODY_SIZE;
+  l->max_req_body_size = HSS_DEFAULT_MAX_BODY_SIZE;
+  l->rx_buff_thresh = HSS_DEFAULT_RX_BUFFER_THRESH;
   l->keepalive_timeout = HSS_DEFAULT_KEEPALIVE_TIMEOUT;
+  l->flags = 0;
 
   /* Get a line of input. */
   if (!unformat_user (input, unformat_line_input, line_input))
@@ -1116,14 +1165,23 @@ hss_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	;
       else if (unformat (line_input, "max-age %d", &l->max_age))
 	;
-      else if (unformat (line_input, "max-body-size %U", unformat_memory_size,
-			 &l->max_body_size))
+      else if (unformat (line_input, "max-req-body-size %U",
+			 unformat_memory_size, &l->max_req_body_size))
+	;
+      else if (unformat (line_input, "rx-buff-thresh %U", unformat_memory_size,
+			 &l->rx_buff_thresh))
 	;
       else if (unformat (line_input, "keepalive-timeout %d",
 			 &l->keepalive_timeout))
 	;
       else if (unformat (line_input, "ptr-thresh %U", unformat_memory_size,
 			 &l->use_ptr_thresh))
+	;
+      else if (unformat (line_input, "http1-only"))
+	l->flags |= HSS_LISTENER_F_HTTP1_ONLY;
+      /* Deprecated */
+      else if (unformat (line_input, "max-body-size %U", unformat_memory_size,
+			 &l->max_req_body_size))
 	;
       else
 	{
@@ -1178,22 +1236,24 @@ done:
  * Enable the static http server
  *
  * @cliexpar
- * This command enables the static http server. Only the www-root
- * parameter is required
+ * This command enables the static http server. Listeners can be added later
  * @clistart
  * http static server www-root /tmp/www uri tcp://0.0.0.0/80 cache-size 2m
  * @cliend
- * @cliexcmd{http static server www-root <path> [prealloc-fios <nn>]
- *   [private-segment-size <nnMG>] [fifo-size <nbytes>] [uri <uri>]
- *   [keepalive-timeout <nn>]}
+ * @cliexcmd{http static server [private-segment-size <nnMG>]
+ * [fifo-size <nbytes>] [prealloc-fifos <nn>] [debug <nn>] [uri <uri>]
+ * [www-root <path>] [url-handlers] [cache-size <nn>] [max-age <nseconds>]
+ * [max-req-body-size <nn>] [rx-buff-thresh <nn>] [keepalive-timeout <nn>]
+ * [ptr-thresh <nn>] [http1-only]}
 ?*/
 VLIB_CLI_COMMAND (hss_create_command, static) = {
   .path = "http static server",
   .short_help =
-    "http static server [www-root <path>] [url-handlers]\n"
-    "[private-segment-size <nnMG>] [fifo-size <nbytes>] [max-age <nseconds>]\n"
-    "[uri <uri>] [ptr-thresh <nn>] [prealloc-fifos <nn>] [debug [nn]]\n"
-    "[keepalive-timeout <nn>] [max-body-size <nn>]\n",
+    "http static server [private-segment-size <nnMG>] [fifo-size <nbytes>]\n"
+    "[prealloc-fifos <nn>] [debug <nn>] [uri <uri>] [www-root <path>]\n"
+    "[url-handlers] [cache-size <nn>] [max-age <nseconds>]\n"
+    "[max-req-body-size <nn>] [rx-buff-thresh <nn>] [keepalive-timeout <nn>]\n"
+    "[ptr-thresh <nn>] [http1-only]\n",
   .function = hss_create_command_fn,
 };
 
@@ -1214,6 +1274,13 @@ hss_add_del_listener_command_fn (vlib_main_t *vm, unformat_input_t *input,
   if (!unformat_user (input, unformat_line_input, line_input))
     return clib_error_return (0, "No input provided");
 
+  l->cache_size = 10 << 20;
+  l->max_age = HSS_DEFAULT_MAX_AGE;
+  l->max_req_body_size = HSS_DEFAULT_MAX_BODY_SIZE;
+  l->rx_buff_thresh = HSS_DEFAULT_RX_BUFFER_THRESH;
+  l->keepalive_timeout = HSS_DEFAULT_KEEPALIVE_TIMEOUT;
+  l->flags = 0;
+
   while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
     {
       if (unformat (line_input, "add"))
@@ -1229,16 +1296,25 @@ hss_add_del_listener_command_fn (vlib_main_t *vm, unformat_input_t *input,
       else if (unformat (line_input, "cache-size %U", unformat_memory_size,
 			 &l->cache_size))
 	;
+      else if (unformat (line_input, "max-age %d", &l->max_age))
+	;
+      else if (unformat (line_input, "max-req-body-size %U",
+			 unformat_memory_size, &l->max_req_body_size))
+	;
+      else if (unformat (line_input, "rx-buff-thresh %U", unformat_memory_size,
+			 &l->rx_buff_thresh))
+	;
       else if (unformat (line_input, "keepalive-timeout %d",
 			 &l->keepalive_timeout))
 	;
       else if (unformat (line_input, "ptr-thresh %U", unformat_memory_size,
 			 &l->use_ptr_thresh))
 	;
-      else if (unformat (line_input, "max-age %d", &l->max_age))
-	;
+      else if (unformat (line_input, "http1-only"))
+	l->flags |= HSS_LISTENER_F_HTTP1_ONLY;
+      /* Deprecated */
       else if (unformat (line_input, "max-body-size %U", unformat_memory_size,
-			 &l->max_body_size))
+			 &l->max_req_body_size))
 	;
       else
 	{
@@ -1291,10 +1367,28 @@ done:
   return error;
 }
 
+/*?
+ * Add static http server listener
+ *
+ * @cliexpar
+ * Add a static http server listener. The listener can be used to
+ * serve static files from the www-root directory or to handle
+ * requests using url handlers.
+ * @clistart
+ * http static listener www-root /tmp/www uri tcp://0.0.0.0/80 cache-size 2m
+ * @cliend
+ * @cliexcmd{http static listener [uri <uri>] [www-root <path>] [url-handlers]
+ * [cache-size <nn>] [max-age <nseconds>] [max-req-body-size <nn>]
+ * [rx-buff-thresh <nn>] [keepalive-timeout <nn>] [ptr-thresh <nn>]
+ * [http1-only]}
+?*/
 VLIB_CLI_COMMAND (hss_add_del_listener_command, static) = {
   .path = "http static listener",
-  .short_help = "http static listener [add|del] uri <uri>\n"
-		"[www-root <path>] [url-handlers] \n",
+  .short_help =
+    "http static listener [add|del] [uri <uri>] [www-root <path>]\n"
+    "[url-handlers] [cache-size <nn>] [max-age <nseconds>]\n"
+    "[max-req-body-size <nn>] [rx-buff-thresh <nn>] [keepalive-timeout <nn>]\n"
+    "[ptr-thresh <nn>] [http1-only]\n",
   .function = hss_add_del_listener_command_fn,
 };
 

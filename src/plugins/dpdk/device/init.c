@@ -1386,6 +1386,15 @@ dpdk_config (vlib_main_t * vm, unformat_input_t * input)
       tmp = format (0, "vpp%c", 0);
       vec_add1 (conf->eal_init_args, tmp);
     }
+
+  /* Remap main lcore onto DPDK lcore 0 if it exceeds the max lcore index */
+  if (tm->main_lcore >= RTE_MAX_LCORE)
+    {
+      tmp = format (0, "--lcores%c", 0);
+      vec_add1 (conf->eal_init_args, tmp);
+      tmp = format (0, "0@%u%c", tm->main_lcore, 0);
+      vec_add1 (conf->eal_init_args, tmp);
+    }
 #endif
 
   if (no_pci == 0 && geteuid () == 0)
@@ -1544,7 +1553,7 @@ dpdk_update_link_state (dpdk_device_t * xd, f64 now)
 	u8 old_link_state;
 	u8 new_link_state;
       } *ed;
-      ed = ELOG_DATA (&vlib_global_main.elog_main, e);
+      ed = ELOG_DATA (vlib_get_elog_main (), e);
       ed->sw_if_index = xd->sw_if_index;
       ed->admin_up = (xd->flags & DPDK_DEVICE_FLAG_ADMIN_UP) != 0;
       ed->old_link_state = (u8)
@@ -1591,7 +1600,7 @@ dpdk_update_link_state (dpdk_device_t * xd, f64 now)
 	    u32 sw_if_index;
 	    u32 flags;
 	  } *ed;
-	  ed = ELOG_DATA (&vlib_global_main.elog_main, e);
+	  ed = ELOG_DATA (vlib_get_elog_main (), e);
 	  ed->sw_if_index = xd->sw_if_index;
 	  ed->flags = hw_flags;
 	}

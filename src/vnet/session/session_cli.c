@@ -404,7 +404,7 @@ typedef struct session_cli_filter_
   session_cli_endpt_flags_t endpt_flags;
   session_state_t *states;
   transport_proto_t transport_proto;
-  u32 thread_index;
+  clib_thread_index_t thread_index;
   u32 verbose;
 } session_cli_filter_t;
 
@@ -521,7 +521,8 @@ session_cli_show_session_filter (vlib_main_t *vm, session_cli_filter_t *sf)
 }
 
 void
-session_cli_show_events_thread (vlib_main_t * vm, u32 thread_index)
+session_cli_show_events_thread (vlib_main_t *vm,
+				clib_thread_index_t thread_index)
 {
   session_worker_t *wrk;
 
@@ -540,7 +541,7 @@ session_cli_show_events_thread (vlib_main_t * vm, u32 thread_index)
 }
 
 static void
-session_cli_show_events (vlib_main_t * vm, u32 thread_index)
+session_cli_show_events (vlib_main_t *vm, clib_thread_index_t thread_index)
 {
   session_main_t *smm = &session_main;
   if (!thread_index)
@@ -584,7 +585,7 @@ static clib_error_t *
 show_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
 			 vlib_cli_command_t * cmd)
 {
-  u8 one_session = 0, do_listeners = 0, sst, do_elog = 0, do_filter = 0;
+  u8 one_session = 0, do_listeners = 0, do_elog = 0, do_filter = 0;
   u32 track_index, thread_index = 0, session_index;
   transport_proto_t transport_proto = TRANSPORT_PROTO_INVALID;
   session_state_t state = SESSION_N_STATES;
@@ -745,7 +746,7 @@ show_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
       u8 *str = format (0, "%U", format_session, s, 3);
       if (do_elog && s->session_state != SESSION_STATE_LISTENING)
 	{
-	  elog_main_t *em = &vlib_global_main.elog_main;
+	  elog_main_t *em = vlib_get_elog_main ();
 	  transport_connection_t *tc;
 	  f64 dt;
 
@@ -764,18 +765,18 @@ show_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
 
   if (do_listeners)
     {
-      sst = session_type_from_proto_and_ip (transport_proto, 1);
+      u8 sst4 = session_type_from_proto_and_ip (transport_proto, 1);
+      u8 sst6 = session_type_from_proto_and_ip (transport_proto, 0);
       vlib_cli_output (vm, "%-" SESSION_CLI_ID_LEN "s%-24s", "Listener",
 		       "App");
 
       pool_foreach (s, smm->wrk[0].sessions)  {
-	if (s->session_state != SESSION_STATE_LISTENING
-	    || s->session_type != sst)
-	  continue;
-	app_wrk = app_worker_get (s->app_wrk_index);
-	app_name = application_name_from_index (app_wrk->app_index);
-	vlib_cli_output (vm, "%U%-25v%", format_session, s, 0,
-			 app_name);
+	  if (s->session_state != SESSION_STATE_LISTENING ||
+	      (s->session_type != sst4 && s->session_type != sst6))
+	    continue;
+	  app_wrk = app_worker_get (s->app_wrk_index);
+	  app_name = application_name_from_index (app_wrk->app_index);
+	  vlib_cli_output (vm, "%U%-25v%", format_session, s, 0, app_name);
       }
       goto done;
     }
@@ -824,7 +825,7 @@ clear_session_command_fn (vlib_main_t * vm, unformat_input_t * input,
 			  vlib_cli_command_t * cmd)
 {
   session_main_t *smm = &session_main;
-  u32 thread_index = 0, clear_all = 0;
+  clib_thread_index_t thread_index = 0, clear_all = 0;
   session_worker_t *wrk;
   u32 session_index = ~0;
   session_t *session;

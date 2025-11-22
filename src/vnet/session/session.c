@@ -36,7 +36,8 @@ typedef enum
 } session_evt_family_t;
 
 static inline int
-session_send_evt_to_thread (void *data, void *args, u32 thread_index,
+session_send_evt_to_thread (void *data, void *args,
+			    clib_thread_index_t thread_index,
 			    session_evt_type_t evt_type,
 			    session_evt_family_t family)
 {
@@ -105,7 +106,8 @@ session_send_io_evt_to_thread (svm_fifo_t * f, session_evt_type_t evt_type)
 
 /* Deprecated, use session_program_* functions */
 int
-session_send_io_evt_to_thread_custom (void *data, u32 thread_index,
+session_send_io_evt_to_thread_custom (void *data,
+				      clib_thread_index_t thread_index,
 				      session_evt_type_t evt_type)
 {
   return session_send_evt_to_thread (data, 0, thread_index, evt_type,
@@ -154,15 +156,16 @@ session_send_ctrl_evt_to_thread (session_t * s, session_evt_type_t evt_type)
 }
 
 void
-session_send_rpc_evt_to_thread_force (u32 thread_index, void *fp,
-				      void *rpc_args)
+session_send_rpc_evt_to_thread_force (clib_thread_index_t thread_index,
+				      void *fp, void *rpc_args)
 {
   session_send_evt_to_thread (fp, rpc_args, thread_index, SESSION_CTRL_EVT_RPC,
 			      SESSION_EVT_RPC);
 }
 
 void
-session_send_rpc_evt_to_thread (u32 thread_index, void *fp, void *rpc_args)
+session_send_rpc_evt_to_thread (clib_thread_index_t thread_index, void *fp,
+				void *rpc_args)
 {
   if (thread_index != vlib_get_thread_index ())
     session_send_rpc_evt_to_thread_force (thread_index, fp, rpc_args);
@@ -225,7 +228,7 @@ sesssion_reschedule_tx (transport_connection_t * tc)
 static void
 session_program_transport_ctrl_evt (session_t * s, session_evt_type_t evt)
 {
-  u32 thread_index = vlib_get_thread_index ();
+  clib_thread_index_t thread_index = vlib_get_thread_index ();
   session_evt_elt_t *elt;
   session_worker_t *wrk;
 
@@ -247,7 +250,7 @@ session_program_transport_ctrl_evt (session_t * s, session_evt_type_t evt)
 }
 
 session_t *
-session_alloc (u32 thread_index)
+session_alloc (clib_thread_index_t thread_index)
 {
   session_worker_t *wrk = &session_main.wrk[thread_index];
   session_t *s;
@@ -322,6 +325,27 @@ session_cleanup_notify (session_t * s, session_cleanup_ntf_t ntf)
       return;
     }
   app_worker_cleanup_notify (app_wrk, s, ntf);
+}
+
+static void
+session_cleanup_notify_custom (session_t *s, session_cleanup_ntf_t ntf,
+			       transport_cleanup_cb_fn cb_fn)
+{
+  app_worker_t *app_wrk;
+
+  app_wrk = app_worker_get_if_valid (s->app_wrk_index);
+  if (PREDICT_FALSE (!app_wrk))
+    {
+      if (ntf == SESSION_CLEANUP_TRANSPORT)
+	{
+	  transport_cleanup_cb (cb_fn, session_get_transport (s));
+	  return;
+	}
+
+      session_cleanup (s);
+      return;
+    }
+  app_worker_cleanup_notify_custom (app_wrk, s, ntf, cb_fn);
 }
 
 void
@@ -466,7 +490,7 @@ session_t *
 session_alloc_for_connection (transport_connection_t * tc)
 {
   session_t *s;
-  u32 thread_index = tc->thread_index;
+  clib_thread_index_t thread_index = tc->thread_index;
 
   ASSERT (thread_index == vlib_get_thread_index ()
 	  || transport_protocol_is_cl (tc->proto));
@@ -478,6 +502,24 @@ session_alloc_for_connection (transport_connection_t * tc)
   /* Attach transport to session and vice versa */
   s->connection_index = tc->c_index;
   tc->s_index = s->session_index;
+  return s;
+}
+
+static session_t *
+session_alloc_for_stream (session_handle_t parent_handle)
+{
+  session_t *s, *ps;
+  clib_thread_index_t thread_index =
+    session_thread_from_handle (parent_handle);
+
+  ASSERT (thread_index == vlib_get_thread_index ());
+
+  ps = session_get_from_handle (parent_handle);
+  s = session_alloc (thread_index);
+  s->listener_handle = SESSION_INVALID_HANDLE;
+  s->session_type = ps->session_type;
+  session_set_state (s, SESSION_STATE_CLOSED);
+
   return s;
 }
 
@@ -638,7 +680,7 @@ session_dequeue_notify (session_t *s)
  */
 void
 session_main_flush_enqueue_events (transport_proto_t transport_proto,
-				   u32 thread_index)
+				   clib_thread_index_t thread_index)
 {
   session_worker_t *wrk = session_main_get_worker (thread_index);
   session_handle_t *handles;
@@ -725,6 +767,7 @@ session_stream_connect_notify (transport_connection_t * tc,
   s = session_alloc_for_connection (tc);
   session_set_state (s, SESSION_STATE_CONNECTING);
   s->app_wrk_index = app_wrk->wrk_index;
+  s->listener_handle = SESSION_INVALID_HANDLE;
   s->opaque = opaque;
   new_si = s->session_index;
   new_ti = s->thread_index;
@@ -772,7 +815,7 @@ session_switch_pool_closed_rpc (void *arg)
 typedef struct _session_switch_pool_args
 {
   u32 session_index;
-  u32 thread_index;
+  clib_thread_index_t thread_index;
   u32 new_thread_index;
   u32 new_session_index;
 } session_switch_pool_args_t;
@@ -784,13 +827,15 @@ static void
 session_switch_pool (void *cb_args)
 {
   session_switch_pool_args_t *args = (session_switch_pool_args_t *) cb_args;
-  session_handle_t sh, new_sh;
+  session_handle_t new_sh;
   segment_manager_t *sm;
   app_worker_t *app_wrk;
   session_t *s;
 
   ASSERT (args->thread_index == vlib_get_thread_index ());
   s = session_get (args->session_index, args->thread_index);
+  new_sh =
+    session_make_handle (args->new_session_index, args->new_thread_index);
 
   app_wrk = app_worker_get_if_valid (s->app_wrk_index);
   if (!app_wrk)
@@ -798,6 +843,8 @@ session_switch_pool (void *cb_args)
 
   if (!(s->flags & SESSION_F_PROXY))
     {
+      if (svm_fifo_max_dequeue (s->tx_fifo))
+	session_program_tx_io_evt (new_sh, SESSION_IO_EVT_TX);
       /* Cleanup fifo segment slice state for fifos */
       sm = app_worker_get_connect_segment_manager (app_wrk);
       segment_manager_detach_fifo (sm, &s->rx_fifo);
@@ -808,8 +855,6 @@ session_switch_pool (void *cb_args)
   if (s->session_state >= SESSION_STATE_TRANSPORT_CLOSING)
     goto app_closed;
 
-  new_sh =
-    session_make_handle (args->new_session_index, args->new_thread_index);
   app_worker_migrate_notify (app_wrk, s, new_sh);
 
   clib_mem_free (cb_args);
@@ -817,10 +862,12 @@ session_switch_pool (void *cb_args)
 
 app_closed:
   /* Session closed during migration. Clean everything up */
-  sh = session_handle (s);
   session_send_rpc_evt_to_thread (args->new_thread_index,
 				  session_switch_pool_closed_rpc,
-				  uword_to_pointer (sh, void *));
+				  uword_to_pointer (new_sh, void *));
+  transport_cleanup (session_get_transport_proto (s), s->connection_index,
+		     s->thread_index);
+  session_cleanup (s);
   clib_mem_free (cb_args);
 }
 
@@ -828,8 +875,8 @@ app_closed:
  * Move dgram session to the right thread
  */
 int
-session_dgram_connect_notify (transport_connection_t * tc,
-			      u32 old_thread_index, session_t ** new_session)
+session_dgram_connect_notify (transport_connection_t *tc,
+			      session_handle_tu_t osh, session_t **new_session)
 {
   session_t *new_s;
   session_switch_pool_args_t *rpc_args;
@@ -839,8 +886,9 @@ session_dgram_connect_notify (transport_connection_t * tc,
   /*
    * Clone half-open session to the right thread.
    */
-  new_s = session_clone_safe (tc->s_index, old_thread_index);
+  new_s = session_clone_safe (tc->s_index, osh.thread_index);
   new_s->connection_index = tc->c_index;
+  new_s->listener_handle = SESSION_INVALID_HANDLE;
   session_set_state (new_s, SESSION_STATE_READY);
   new_s->flags |= SESSION_F_IS_MIGRATING;
 
@@ -864,7 +912,7 @@ session_dgram_connect_notify (transport_connection_t * tc,
   rpc_args->new_session_index = new_s->session_index;
   rpc_args->new_thread_index = new_s->thread_index;
   rpc_args->session_index = tc->s_index;
-  rpc_args->thread_index = old_thread_index;
+  rpc_args->thread_index = osh.thread_index;
   session_send_rpc_evt_to_thread (rpc_args->thread_index, session_switch_pool,
 				  rpc_args);
 
@@ -942,7 +990,6 @@ session_transport_delete_notify (transport_connection_t * tc)
       session_lookup_del_session (s);
       session_set_state (s, SESSION_STATE_TRANSPORT_DELETED);
       session_cleanup_notify (s, SESSION_CLEANUP_TRANSPORT);
-      svm_fifo_dequeue_drop_all (s->tx_fifo);
       break;
     case SESSION_STATE_APP_CLOSED:
       /* Cleanup lookup table as transport needs to still be valid.
@@ -953,7 +1000,6 @@ session_transport_delete_notify (transport_connection_t * tc)
       session_lookup_del_session (s);
       session_set_state (s, SESSION_STATE_TRANSPORT_DELETED);
       session_cleanup_notify (s, SESSION_CLEANUP_TRANSPORT);
-      svm_fifo_dequeue_drop_all (s->tx_fifo);
       session_program_transport_ctrl_evt (s, SESSION_CTRL_EVT_CLOSE);
       break;
     case SESSION_STATE_TRANSPORT_DELETED:
@@ -964,8 +1010,81 @@ session_transport_delete_notify (transport_connection_t * tc)
       session_delete (s);
       break;
     default:
-      clib_warning ("session state %u", s->session_state);
+      clib_warning ("session %u state %u", s->session_index, s->session_state);
+      session_set_state (s, SESSION_STATE_TRANSPORT_DELETED);
       session_cleanup_notify (s, SESSION_CLEANUP_TRANSPORT);
+      session_delete (s);
+      break;
+    }
+}
+
+/**
+ * Request from transport to program connection deletion
+ *
+ * Similar to session_transport_delete_notify just that transport
+ * is asking session layer to delete the transport connection after
+ * it delievers notifications to app. Must be used if transport
+ * stats are to be collected.
+ */
+void
+session_transport_delete_request (transport_connection_t *tc,
+				  transport_cleanup_cb_fn cb_fn)
+{
+  session_t *s;
+
+  /* App might've been removed already */
+  if (!(s = session_get_if_valid (tc->s_index, tc->thread_index)))
+    {
+      transport_cleanup_cb (cb_fn, tc);
+      return;
+    }
+
+  switch (s->session_state)
+    {
+    case SESSION_STATE_CREATED:
+      /* Session was created but accept notification was not yet sent to the
+       * app. Cleanup everything. */
+      session_lookup_del_session (s);
+      segment_manager_dealloc_fifos (s->rx_fifo, s->tx_fifo);
+      transport_cleanup_cb (cb_fn, tc);
+      session_free (s);
+      break;
+    case SESSION_STATE_ACCEPTING:
+    case SESSION_STATE_TRANSPORT_CLOSING:
+    case SESSION_STATE_CLOSING:
+    case SESSION_STATE_TRANSPORT_CLOSED:
+      /* If transport finishes or times out before we get a reply
+       * from the app, mark transport as closed and wait for reply
+       * before removing the session. Cleanup session table in advance
+       * because transport will soon be closed and closed sessions
+       * are assumed to have been removed from the lookup table */
+      session_lookup_del_session (s);
+      session_set_state (s, SESSION_STATE_TRANSPORT_DELETED);
+      session_cleanup_notify_custom (s, SESSION_CLEANUP_TRANSPORT, cb_fn);
+      break;
+    case SESSION_STATE_APP_CLOSED:
+      /* Cleanup lookup table as transport needs to still be valid.
+       * Program transport close to ensure that all session events
+       * have been cleaned up. Once transport close is called, the
+       * session is just removed because both transport and app have
+       * confirmed the close*/
+      session_lookup_del_session (s);
+      session_set_state (s, SESSION_STATE_TRANSPORT_DELETED);
+      session_cleanup_notify_custom (s, SESSION_CLEANUP_TRANSPORT, cb_fn);
+      session_program_transport_ctrl_evt (s, SESSION_CTRL_EVT_CLOSE);
+      break;
+    case SESSION_STATE_TRANSPORT_DELETED:
+      transport_cleanup_cb (cb_fn, tc);
+      break;
+    case SESSION_STATE_CLOSED:
+      session_cleanup_notify_custom (s, SESSION_CLEANUP_TRANSPORT, cb_fn);
+      session_set_state (s, SESSION_STATE_TRANSPORT_DELETED);
+      session_delete (s);
+      break;
+    default:
+      clib_warning ("session %u state %u", s->session_index, s->session_state);
+      session_set_state (s, SESSION_STATE_TRANSPORT_DELETED);
+      session_cleanup_notify_custom (s, SESSION_CLEANUP_TRANSPORT, cb_fn);
       session_delete (s);
       break;
     }
@@ -998,7 +1117,6 @@ session_transport_closed_notify (transport_connection_t * tc)
   if (s->session_state == SESSION_STATE_READY)
     {
       session_transport_closing_notify (tc);
-      svm_fifo_dequeue_drop_all (s->tx_fifo);
       session_set_state (s, SESSION_STATE_TRANSPORT_CLOSED);
     }
   /* If app close has not been received or has not yet resulted in
@@ -1024,7 +1142,6 @@ session_transport_reset_notify (transport_connection_t * tc)
   session_t *s;
 
   s = session_get (tc->s_index, tc->thread_index);
-  svm_fifo_dequeue_drop_all (s->tx_fifo);
   if (s->session_state >= SESSION_STATE_TRANSPORT_CLOSING)
     return;
   if (s->session_state == SESSION_STATE_ACCEPTING)
@@ -1064,8 +1181,8 @@ session_stream_accept_notify (transport_connection_t * tc)
  * Accept a stream session. Optionally ping the server by callback.
  */
 int
-session_stream_accept (transport_connection_t * tc, u32 listener_index,
-		       u32 thread_index, u8 notify)
+session_stream_accept (transport_connection_t *tc, u32 listener_index,
+		       clib_thread_index_t thread_index, u8 notify)
 {
   session_t *s;
   int rv;
@@ -1099,8 +1216,8 @@ session_stream_accept (transport_connection_t * tc, u32 listener_index,
 }
 
 int
-session_dgram_accept (transport_connection_t * tc, u32 listener_index,
-		      u32 thread_index)
+session_dgram_accept (transport_connection_t *tc, u32 listener_index,
+		      clib_thread_index_t thread_index)
 {
   app_worker_t *app_wrk;
   session_t *s;
@@ -1250,6 +1367,67 @@ session_open (session_endpoint_cfg_t *rmt, session_handle_t *rsh)
   transport_service_type_t tst;
   tst = transport_protocol_service_type (rmt->transport_proto);
   return session_open_srv_fns[tst](rmt, rsh);
+}
+
+/**
+ * Ask transport to open stream on existing connection.
+ */
+int
+session_open_stream (session_endpoint_cfg_t *sep, session_handle_t *rsh)
+{
+  transport_connection_t *tc;
+  transport_endpoint_cfg_t *tep;
+  app_worker_t *app_wrk;
+  session_t *s;
+  u32 conn_index;
+  int rv;
+
+  app_wrk = app_worker_get (sep->app_wrk_index);
+  tep = session_endpoint_to_transport_cfg (sep);
+
+  /* allocate session and fifos now */
+  s = session_alloc_for_stream (sep->parent_handle);
+  s->app_wrk_index = app_wrk->wrk_index;
+  s->opaque = sep->opaque;
+  s->flags |= SESSION_F_STREAM;
+  if ((rv = app_worker_init_connected (app_wrk, s)))
+    {
+      session_free (s);
+      if (app_worker_application_is_builtin (app_wrk))
+	return rv;
+      return app_worker_connect_notify (app_wrk, 0, rv, sep->opaque);
+    }
+
+  rv = transport_connect_stream (sep->transport_proto, tep, s, &conn_index);
+  if (rv < 0)
+    {
+      SESSION_DBG ("Transport failed to open stream.");
+      segment_manager_dealloc_fifos (s->rx_fifo, s->tx_fifo);
+      session_free (s);
+      if (app_worker_application_is_builtin (app_wrk))
+	return rv;
+      return app_worker_connect_notify (app_wrk, 0, rv, sep->opaque);
+    }
+
+  session_set_state (s, SESSION_STATE_READY);
+
+  tc =
+    transport_get_connection (sep->transport_proto, conn_index,
+			      session_thread_from_handle (sep->parent_handle));
+
+  /* Attach transport to session and vice versa */
+  s->connection_index = tc->c_index;
+  tc->s_index = s->session_index;
+  *rsh = session_handle (s);
+
+  /* builtin apps are synchronous */
+  if (app_worker_application_is_builtin (app_wrk))
+    {
+      s->flags |= SESSION_F_RX_READY;
+      return SESSION_E_NONE;
+    }
+
+  return app_worker_connect_notify (app_wrk, s, SESSION_E_NONE, sep->opaque);
 }
 
 /**
@@ -1824,7 +2002,7 @@ session_manager_main_enable (vlib_main_t *vm,
   session_vpp_wrk_mqs_alloc (smm);
 
   /* Initialize segment manager properties */
-  segment_manager_main_init ();
+  segment_manager_main_init (smm->no_dump_segments);
 
   /* Preallocate sessions */
   if (smm->preallocated_sessions)
@@ -2044,6 +2222,9 @@ session_main_init (vlib_main_t * vm)
   smm->port_allocator_min_src_port = 1024;
   smm->port_allocator_max_src_port = 65535;
 
+  /* default enable app socket api */
+  (void) appns_sapi_enable_disable (1 /* is_enable */);
+
   return 0;
 }
 
@@ -2165,8 +2346,6 @@ session_config_fn (vlib_main_t * vm, unformat_input_t * input)
 	  smm->rt_engine_type = RT_BACKEND_ENGINE_NONE;
 	  smm->session_enable_asap = 1;
 	}
-      else if (unformat (input, "use-app-socket-api"))
-	(void) appns_sapi_enable_disable (1 /* is_enable */);
       else if (unformat (input, "poll-main"))
 	smm->poll_main = 1;
       else if (unformat (input, "use-private-rx-mqs"))
@@ -2180,9 +2359,20 @@ session_config_fn (vlib_main_t * vm, unformat_input_t * input)
 	  smm->original_dst_lookup = vlib_get_plugin_symbol (
 	    "nat_plugin.so", "nat44_original_dst_lookup");
 	}
+      else if (unformat (input, "no-dump-segments"))
+	smm->no_dump_segments = 1;
       /*
        * Deprecated but maintained for compatibility
        */
+      else if (unformat (input, "use-app-socket-api"))
+	;
+      else if (unformat (input, "use-bapi-socket-api"))
+	{
+	  clib_warning (
+	    "App attachment using binary-api is deprecated in favor "
+	    "of socket api. Support for bapi may be removed in the future.");
+	  (void) appns_sapi_enable_disable (0 /* is_enable */);
+	}
       else if (unformat (input, "evt_qs_memfd_seg"))
 	;
       else if (unformat (input, "segment-baseva 0x%lx", &tmp))

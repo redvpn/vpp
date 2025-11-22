@@ -25,6 +25,7 @@
 
 #define HSS_DEFAULT_MAX_AGE 600
 #define HSS_DEFAULT_MAX_BODY_SIZE     8192
+#define HSS_DEFAULT_RX_BUFFER_THRESH  1 << 20
 #define HSS_DEFAULT_KEEPALIVE_TIMEOUT 60
 
 /** @file http_static.h
@@ -38,7 +39,7 @@ typedef struct hss_session_
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   u32 session_index;
   /** rx thread index */
-  u32 thread_index;
+  clib_thread_index_t thread_index;
   /** vpp session index, handle */
   u32 vpp_session_index;
   session_handle_t vpp_session_handle;
@@ -46,6 +47,7 @@ typedef struct hss_session_
   u32 listener_index;
   u8 *target_path;
   u8 *target_query;
+  u8 *authority;
   http_req_method_t rt;
   /** Fully-resolved file path */
   u8 *path;
@@ -63,6 +65,10 @@ typedef struct hss_session_
   http_headers_ctx_t resp_headers;
   /** Response header buffer */
   u8 *headers_buf;
+  /** RX buffer (POST body) */
+  u8 *rx_buff;
+  /** Current RX buffer offset */
+  u64 rx_buff_offset;
   /** POST body left to receive */
   u64 left_recv;
   /** threshold for switching to pointers */
@@ -77,7 +83,7 @@ typedef struct hss_session_handle_
     struct
     {
       u32 session_index;
-      u32 thread_index;
+      clib_thread_index_t thread_index;
     };
     u64 as_u64;
   };
@@ -123,6 +129,24 @@ typedef hss_url_handler_rc_t (*hss_url_handler_fn) (hss_url_handler_args_t *);
 typedef void (*hss_register_url_fn) (hss_url_handler_fn, char *, int);
 typedef void (*hss_session_send_fn) (hss_url_handler_args_t *args);
 
+#define foreach_hss_listener_flags                                            \
+  _ (HTTP1_ONLY)                                                              \
+  _ (NEED_CRYPTO)
+
+typedef enum hss_listener_flags_bit_
+{
+#define _(sym) HSS_LISTENER_F_BIT_##sym,
+  foreach_hss_listener_flags
+#undef _
+} hss_listener_flags_bit_t;
+
+typedef enum hss_listener_flags_
+{
+#define _(sym) HSS_LISTENER_F_##sym = 1 << HSS_LISTENER_F_BIT_##sym,
+  foreach_hss_listener_flags
+#undef _
+} __clib_packed hss_listener_flags_t;
+
 typedef struct hss_listener_
 {
   /** Path to file hash table */
@@ -136,7 +160,9 @@ typedef struct hss_listener_
   /** Max cache size before LRU occurs */
   u64 cache_size;
   /** Maximum size of a request body (in bytes) **/
-  u64 max_body_size;
+  u64 max_req_body_size;
+  /** Maximum size of a large memory allocation */
+  u32 rx_buff_thresh;
   /** Timeout during which client connection will stay open */
   u32 keepalive_timeout;
   /** How long a response is considered fresh (in seconds) */
@@ -149,6 +175,7 @@ typedef struct hss_listener_
   u32 l_index;
   /** Listener session handle */
   session_handle_t session_handle;
+  u8 flags;
 } hss_listener_t;
 
 /** \brief Main data structure
@@ -219,7 +246,8 @@ void hss_register_url_handler (hss_url_handler_fn fp, const char *url,
 			       http_req_method_t type);
 void hss_session_send_data (hss_url_handler_args_t *args);
 void hss_builtinurl_json_handlers_init (void);
-hss_session_t *hss_session_get (u32 thread_index, u32 hs_index);
+hss_session_t *hss_session_get (clib_thread_index_t thread_index,
+				u32 hs_index);
 
 #endif /* __included_http_static_h__ */
 

@@ -204,8 +204,18 @@ typedef struct vlib_main_t
   clib_random_buffer_t random_buffer;
 
   /* thread, cpu and numa_node indices */
-  u32 thread_index;
+  clib_thread_index_t thread_index;
   u32 numa_node;
+
+  /* epoll and eventfd */
+  int epoll_fd;
+  int wakeup_fd;
+  int n_epoll_fds;
+  u32 file_poll_skip_loops;
+  u64 epoll_files_ready;
+  u64 epoll_waits;
+  u8 wakeup_pending;
+  u8 thread_sleeps;
 
   /* control-plane API queue signal pending, length indication */
   volatile u32 queue_signal_pending;
@@ -283,6 +293,9 @@ typedef struct vlib_global_main_t
   /* command line arguments */
   u8 **argv;
 
+  /* startup config */
+  u8 *startup_config;
+
   /* post-mortem callbacks */
   void (**post_mortem_callbacks) (void);
 
@@ -299,7 +312,7 @@ typedef struct vlib_global_main_t
   vlib_node_registration_t *node_registrations;
 
   /* Event logger. */
-  elog_main_t elog_main;
+  elog_main_t *elog_main;
   u32 configured_elog_ring_size;
 
   /* Packet trace capture filter */
@@ -325,13 +338,10 @@ extern vlib_global_main_t vlib_global_main;
 always_inline f64
 vlib_time_now (vlib_main_t * vm)
 {
-#if CLIB_DEBUG > 0
-  extern __thread uword __os_thread_index;
-#endif
   /*
    * Make sure folks don't pass &vlib_global_main from a worker thread.
    */
-  ASSERT (vm->thread_index == __os_thread_index);
+  ASSERT (vm->thread_index == os_get_thread_index ());
   return clib_time_now (&vm->clib_time) + vm->time_offset;
 }
 
@@ -490,6 +500,8 @@ void vlib_add_del_post_mortem_callback (void *cb, int is_add);
 
 vlib_main_t *vlib_get_main_not_inline (void);
 elog_main_t *vlib_get_elog_main_not_inline ();
+
+void vlib_update_elog_main (elog_main_t *elog_main);
 
 #endif /* included_vlib_main_h */
 

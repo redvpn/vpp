@@ -19,6 +19,7 @@ For more on plugins please refer to :ref:`add_plugin`.
 
     quic
     cnat
+    npol
     dev_armada
     lcp
     srv6/index
@@ -30,6 +31,7 @@ For more on plugins please refer to :ref:`add_plugin`.
     lb
     lacp
     flowprobe
+    sflow
     map_lw4o6
     mdata
     dhcp6_pd
